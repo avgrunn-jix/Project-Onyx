@@ -1,0 +1,340 @@
+import json
+import math
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / 'experiments'))
+
+import e34_common as cm
+import exp_common as ec
+from onyx_report import wilson_interval
+
+FEATURES_38 = ['bls_period_d', 'bls_duration_d', 'bls_depth_ppm', 'bls_depth_snr', 'bls_power_peak', 'bls_sde', 'transit_count', 'n_transits_observed', 'single_event_fraction',
+               'dur_at_grid_edge', 'duty_cycle', 'odd_even_depth_diff_ppm', 'odd_even_z', 'secondary_depth_ppm', 'secondary_z', 'secondary_phase', 'implied_radius_rjup',
+               'duration_ratio', 'harmonic_power_ratio', 'shape_v_u_ratio', 'in_transit_scatter_ppm', 'depth_scatter_ppm', 'flux_std_ppm', 'flux_mad_ppm', 'flux_skew',
+               'flux_kurtosis', 'cdpp_ppm', 'pointwise_scatter_ppm', 'autocorr_max', 'ls_peak_power', 'gap_fraction', 'star_teff', 'star_radius', 'star_logg',
+               'centroid_shift_col_sigma', 'centroid_shift_row_sigma', 'centroid_shift_total_sigma', 'centroid_shift_total_arcsec']
+FLAGS = ['koi_fpflag_nt', 'koi_fpflag_ss', 'koi_fpflag_co', 'koi_fpflag_ec']
+
+
+def test_conformal_quantile_known_values():
+    scores = np.arange(1, 20) / 20.0
+    assert cm.conformal_quantile(scores, 0.10) == pytest.approx(0.90)
+    assert cm.conformal_quantile(scores, 0.05) == pytest.approx(0.95)
+    assert math.isinf(cm.conformal_quantile(np.arange(1, 10) / 10.0, 0.05))
+    assert cm.conformal_quantile(np.arange(1, 10) / 10.0, 0.20) == pytest.approx(0.8)
+    shuffled = np.random.RandomState(0).permutation(scores)
+    assert cm.conformal_quantile(shuffled, 0.10) == pytest.approx(0.90)
+
+
+def test_conformal_mondrian_and_sets():
+    y = np.array([1, 1, 1, 1, 0, 0, 0, 0])
+    p = np.array([0.9, 0.8, 0.7, 0.6, 0.1, 0.2, 0.3, 0.45])
+    cp = cm.fit_conformal(y, p, 0.20, 'mondrian')
+    assert cp['q1'] == pytest.approx(0.4)
+    assert cp['q0'] == pytest.approx(0.45)
+    has0, has1 = cm.conformal_sets(np.array([0.95, 0.5]), cp)
+    assert list(has0) == [False, False]
+    assert list(has1) == [True, False]
+    assert math.isinf(cm.fit_conformal(y, p, 0.10, 'mondrian')['q0'])
+    common = cm.fit_conformal(y, p, 0.20, 'common')
+    assert common['q0'] == common['q1'] == pytest.approx(np.sort(cm.nonconformity(y, p))[7])
+    v = cm.conformal_verdicts(np.array([0.99, 0.01, 0.5]), {'q0': 0.2, 'q1': 0.2})
+    assert list(v) == [cm.VERDICT_POS, cm.VERDICT_NEG, cm.VERDICT_REVIEW]
+    v = cm.conformal_verdicts(np.array([0.5]), {'q0': 0.1, 'q1': 0.1})
+    assert list(v) == [cm.VERDICT_REVIEW]
+
+
+def test_conformal_marginal_coverage_on_synthetic():
+    rng = np.random.RandomState(1)
+    cover = []
+    for _ in range(300):
+        y = rng.randint(0, 2, 80)
+        p = np.clip(0.5 + (y - 0.5) * rng.uniform(0, 1, 80), 0, 1)
+        cp = cm.fit_conformal(y[:40], p[:40], 0.10, 'common')
+        cover.append(cm.conformal_stats(y[40:], p[40:], cp)['set_coverage'])
+    assert np.mean(cover) >= 0.88
+
+
+def test_accepted_stats_coverage_and_precision():
+    y = np.array([1, 0, 1, 0, 1])
+    v = np.array([cm.VERDICT_POS, cm.VERDICT_POS, cm.VERDICT_NEG, cm.VERDICT_NEG, cm.VERDICT_REVIEW], dtype=object)
+    st = cm.accepted_stats(y, v)
+    assert st['n_accepted'] == 4 and st['n_errors'] == 2
+    assert st['coverage'] == pytest.approx(0.8)
+    assert st['precision'] == pytest.approx(0.5)
+    assert st['review_share'] == pytest.approx(0.2)
+    v2 = cm.verdicts(np.array([0.9, 0.5, 0.1, 0.9]), np.array([0.01, 0.01, 0.01, 0.4]), 0.5, 0.5, 0.30)
+    assert list(v2) == [cm.VERDICT_POS, cm.VERDICT_POS, cm.VERDICT_NEG, cm.VERDICT_REVIEW]
+
+
+def test_wilson_criterion_boundary():
+    target = cm.TARGETS['a']
+    assert wilson_interval(0, 35)[1] <= 0.10
+    assert cm.passes(0, 35, target)
+    assert not cm.passes(0, 34, target)
+    assert cm.passes(1, 10, cm.TARGETS['c'])
+    assert not cm.passes(2, 10, cm.TARGETS['c'])
+    assert not cm.passes(0, 1, cm.TARGETS['c'])
+
+
+def test_select_thresholds_tie_breaks():
+    y = np.array([1] * 50 + [0] * 50)
+    p = np.array([0.9] * 50 + [0.1] * 50)
+    s = np.full(100, 0.01)
+    best, n_ok = cm.select_thresholds(y, p, s, cm.TARGETS['a'])
+    assert n_ok > 0
+    assert best['coverage'] == 1.0 and best['precision'] == 1.0
+    assert (best['t_plus'], best['t_minus'], best['s0']) == (0.90, 0.10, 0.05)
+
+
+def test_select_thresholds_prefers_coverage_then_precision():
+    rng = np.random.RandomState(3)
+    y = np.array([1] * 60 + [0] * 60)
+    p = np.concatenate([rng.uniform(0.55, 1.0, 60), rng.uniform(0.0, 0.45, 60)])
+    p[:3] = 0.52
+    y[:3] = 0
+    s = np.full(120, 0.02)
+    best, _ = cm.select_thresholds(y, p, s, cm.TARGETS['a'])
+    rows = cm.grid_search(y, p, s)
+    ok = [r for r in rows if cm.passes(r['n_errors'], r['n_accepted'], cm.TARGETS['a'])]
+    assert best['coverage'] == max(r['coverage'] for r in ok)
+    assert best['precision'] == max(r['precision'] for r in ok if r['coverage'] == best['coverage'])
+
+
+def test_select_thresholds_unreachable():
+    y = np.array([1, 0] * 20)
+    p = np.full(40, 0.9)
+    s = np.full(40, 0.01)
+    best, n_ok = cm.select_thresholds(y, p, s, cm.TARGETS['a'])
+    assert best is None and n_ok == 0
+    small_y = np.ones(20, dtype=int)
+    best, _ = cm.select_thresholds(small_y, np.full(20, 0.99), np.full(20, 0.01), cm.TARGETS['a'])
+    assert best is None
+
+
+def test_star_bootstrap_takes_whole_star():
+    groups = np.array(['a', 'a', 'a', 'b', 'c', 'c', 'd'])
+    sizes = {'a': 3, 'b': 1, 'c': 2, 'd': 1}
+    for idx in ec.star_bootstrap_indices(groups, 200, 7):
+        picked = pd.Series(groups[idx]).value_counts()
+        for star, cnt in picked.items():
+            assert cnt % sizes[star] == 0
+        for star in picked.index:
+            members = set(np.where(groups == star)[0])
+            assert members <= set(idx)
+
+
+def test_bagging_uses_whole_stars_of_fit_set_only():
+    rng = np.random.RandomState(0)
+    groups = np.repeat([f"s{i}" for i in range(40)], 2)
+    X = rng.normal(size=(80, 3))
+    y = (X[:, 0] + 0.3 * rng.normal(size=80) > 0).astype(int)
+    model = cm.BaggedLGBM({'n_estimators': 10, 'num_leaves': 4, 'min_child_samples': 5}, seed=42, n_models=5).fit(X, y, groups)
+    for idx, stars, _ in model.bags(y, groups):
+        assert set(groups[idx]) == set(stars)
+        assert set(groups[idx]) <= set(groups)
+        counts = pd.Series(groups[idx]).value_counts()
+        assert all(c % 2 == 0 for c in counts)
+    p, s = model.predict_all(X)
+    assert p.shape == s.shape == (80,)
+    again = cm.BaggedLGBM({'n_estimators': 10, 'num_leaves': 4, 'min_child_samples': 5}, seed=42, n_models=5).fit(X, y, groups)
+    assert np.array_equal(again.predict_all(X)[0], p)
+
+
+def test_real_split_test_stars_not_in_fit_or_calib():
+    split = ec.OUT_DIR
+    if not (split / 'split_test_ids.csv').exists() or not (split / ec.SPLIT_STARS_FILE).exists():
+        pytest.skip('E1 split files are not present')
+    test_ids = set(pd.read_csv(split / 'split_test_ids.csv', dtype={'target_id': str})['target_id'])
+    fit = cm.load_split_ids(split, ec.PART_TRAIN) | cm.load_split_ids(split, ec.PART_VAL)
+    calib = cm.load_split_ids(split, ec.PART_CALIB)
+    assert not (test_ids & fit)
+    assert not (test_ids & calib)
+    assert not (fit & calib)
+
+
+def test_variant_definitions_on_38_features():
+    v = cm.variant_definitions(FEATURES_38)
+    counts = {k: d['n_features'] if 'n_features' in d else len(d['features']) for k, d in v.items()}
+    assert counts == {'A0': 38, 'A1': 36, 'A2': 37, 'A3': 34, 'A4': 33, 'A5': 29, 'A6': 27, 'A7': 26}
+    assert set(v['A7']['removed']) == set(v['A5']['removed']) | set(v['A1']['removed']) | set(v['A2']['removed'])
+    assert cm.lr_baseline_features() == ['bls_depth_snr', 'bls_depth_ppm', 'bls_period_d', 'centroid_shift_total_sigma']
+
+
+def test_freeze_never_reads_test_ids_statically():
+    for name in ['e34_freeze.py', 'e34_common.py']:
+        src = (ROOT / 'experiments' / name).read_text(encoding='utf-8')
+        assert 'split_test_ids' not in src
+        assert 'PART_TEST' not in src
+    with pytest.raises(ValueError):
+        cm.load_split_ids(ec.OUT_DIR, ec.PART_TEST)
+
+
+def synth_features(rng):
+    rows = []
+    stars = [str(1000 + i) for i in range(230)]
+    for i, t in enumerate(stars):
+        n_sig = 1 + int(rng.uniform() < 0.3)
+        for k in range(n_sig):
+            cls = int(rng.uniform() < 0.45)
+            label = 'CONFIRMED' if cls else 'FALSE POSITIVE'
+            status = 'MATCHED'
+            if i % 23 == 0:
+                label, status = 'CANDIDATE', 'MATCHED'
+            if i % 31 == 0 and k == 0:
+                label, status = 'UNMATCHED', 'UNMATCHED'
+            r = {'signal_id': f"{t}_{k}", 'target_id': t, 'signal_index': k, 'pipeline_version': '8', 'mission': 'Kepler', 'label': label, 'match_status': status}
+            for c in FEATURES_38:
+                r[c] = float(rng.normal())
+            sig = 1.0 if cls else -1.0
+            r['centroid_shift_total_sigma'] = float(abs(rng.normal()) + (0.2 if cls else 3.5))
+            r['secondary_depth_ppm'] = float(rng.normal(-2.0 * sig, 1.0))
+            r['bls_depth_snr'] = float(abs(rng.normal(12 + 4 * sig, 3)) + 1)
+            r['bls_period_d'] = float(rng.uniform(0.6, 90))
+            r['bls_depth_ppm'] = float(abs(rng.normal(800, 400)) + 10)
+            r['n_transits_observed'] = float(rng.randint(3, 200))
+            for f in FLAGS:
+                r[f] = 0.0
+            if label == 'FALSE POSITIVE':
+                pick = rng.randint(0, 6)
+                if pick < 4:
+                    r[FLAGS[pick]] = 1.0
+                elif pick == 4:
+                    r[FLAGS[1]] = r[FLAGS[2]] = 1.0
+            r['n_signals_star'] = n_sig
+            rows.append(r)
+    return pd.DataFrame(rows), stars
+
+
+def build_ws(root):
+    rng = np.random.RandomState(5)
+    df, stars = synth_features(rng)
+    run_dir = root / 'run'
+    feat_dir = run_dir / 'demo_aws_2000'
+    feat_dir.mkdir(parents=True)
+    df.to_csv(feat_dir / 'features_demo.csv', index=False)
+    split = root / 'split'
+    split.mkdir()
+    parts = {}
+    for i, t in enumerate(stars):
+        parts[t] = [ec.PART_TRAIN, ec.PART_TRAIN, ec.PART_VAL, 'калибровка', 'калибровка', 'тест'][i % 6]
+    lab = df[ec.labeled_mask(df)]
+    labeled_stars = set(lab['target_id'])
+    rows = []
+    for t in stars:
+        role = 'размеченная' if t in labeled_stars else 'неразмеченная'
+        rows.append({'target_id': t, 'роль': role, 'часть': parts[t] if parts[t] in (ec.PART_TRAIN, ec.PART_VAL) else ec.PART_HIDDEN})
+    pd.DataFrame(rows).to_csv(split / ec.SPLIT_STARS_FILE, index=False)
+    calib = pd.DataFrame([{'target_id': t, 'роль': 'размеченная' if t in labeled_stars else 'неразмеченная'} for t in stars if parts[t] == 'калибровка'])
+    calib.to_csv(split / cm.CALIB_IDS_FILE, index=False)
+    test = pd.DataFrame([{'target_id': t, 'роль': 'размеченная' if t in labeled_stars else 'неразмеченная'} for t in stars if parts[t] == 'тест'])
+    cols = ec.model_feature_columns(df)
+    (split / ec.FEATURE_LIST_FILE).write_text(json.dumps({'features': cols}), encoding='utf-8')
+    params = {'colsample_bytree': 0.75, 'learning_rate': 0.1, 'min_child_samples': 5, 'n_estimators': 50, 'num_leaves': 4, 'reg_lambda': 1.0, 'subsample': 0.85}
+    (split / 'e2_best_params.json').write_text(json.dumps({'params': {'lgbm': params}}), encoding='utf-8')
+    tr_fp = lab[(lab['label'] == 'FALSE POSITIVE') & lab['target_id'].map(lambda t: parts[t] == ec.PART_TRAIN)]
+    oof = []
+    for sid in tr_fp['signal_id']:
+        for m in ['lgbm', 'xgb_ens']:
+            oof.append({'signal_id': sid, 'model': m, 'p_avg': 0.2})
+    pd.DataFrame(oof).to_csv(split / 'e2_oof_predictions.csv', index=False)
+    return {'run': run_dir, 'split': split, 'test_ids': test, 'cols': cols}
+
+
+def git(repo, *args):
+    return subprocess.run(['git', '-C', str(repo), '-c', 'user.name=t', '-c', 'user.email=t@example.invalid'] + list(args), capture_output=True, text=True, check=True)
+
+
+@pytest.fixture(scope='module')
+def e34_flow(tmp_path_factory):
+    import e34_candidates
+    import e34_freeze
+    import e34_test
+    root = tmp_path_factory.mktemp('e34')
+    ws = build_ws(root)
+    out = root / 'out'
+    git(root, 'init', '-q')
+    common = ['--run-dir', str(ws['run']), '--split-dir', str(ws['split']), '--out-dir', str(out)]
+    e34_freeze.main(common + ['--n-boot', '20'])
+    res = {'root': root, 'out': out, 'ws': ws}
+    ws['test_ids'].to_csv(ws['split'] / 'split_test_ids.csv', index=False)
+    with pytest.raises(SystemExit) as exc:
+        e34_test.main(common + ['--repo-root', str(root), '--n-boot', '20'])
+    res['refusal_uncommitted'] = str(exc.value)
+    git(root, 'add', '-f', str(out / cm.DECISION_FILE), str(out / cm.FROZEN_FILE))
+    git(root, 'commit', '-q', '-m', 'freeze')
+    e34_test.main(common + ['--repo-root', str(root), '--n-boot', '20'])
+    with pytest.raises(SystemExit) as exc:
+        e34_test.main(common + ['--repo-root', str(root), '--n-boot', '20'])
+    res['refusal_rerun'] = str(exc.value)
+    e34_candidates.main(common + ['--repo-root', str(root)])
+    frozen = json.loads((out / cm.FROZEN_FILE).read_text(encoding='utf-8'))
+    model = out / frozen['variants']['A1']['model_file']
+    original = model.read_bytes()
+    model.write_bytes(original + b'x')
+    with pytest.raises(e34_test.GuardError) as exc:
+        e34_test.guard(out, root)
+    res['refusal_hash'] = str(exc.value)
+    model.write_bytes(original)
+    dec = out / cm.DECISION_FILE
+    text = dec.read_bytes()
+    dec.write_bytes(text + b'\nchanged\n')
+    with pytest.raises(e34_test.GuardError) as exc:
+        e34_test.guard(out, root)
+    res['refusal_dirty'] = str(exc.value)
+    dec.write_bytes(text)
+    res['guard_ok'] = e34_test.guard(out, root)[1]
+    res['frozen'] = frozen
+    return res
+
+
+def test_flow_freeze_without_test_file_and_outputs(e34_flow):
+    out = e34_flow['out']
+    fr = e34_flow['frozen']
+    assert set(fr['variants']) == {f"A{i}" for i in range(8)}
+    assert fr['variants']['A0']['params'] == json.loads((e34_flow['ws']['split'] / 'e2_best_params.json').read_text())['params']['lgbm']
+    for name in ['E34_test_report.md', 'table_e4.md', 'test_errors.csv', 'risk_coverage_test.png', 'reliability_test.png', 'e34_test_results.json', 'candidate_verdicts.md', 'candidate_verdicts.csv']:
+        assert (out / name).exists(), name
+    assert 'Цели (объявлены до расчёта)' in (out / cm.DECISION_FILE).read_text(encoding='utf-8')
+
+
+def test_flow_bagging_excludes_test_and_calib_stars(e34_flow):
+    import joblib
+    out = e34_flow['out']
+    ws = e34_flow['ws']
+    test_ids = set(ws['test_ids']['target_id'].astype(str))
+    calib = cm.load_split_ids(ws['split'], ec.PART_CALIB)
+    fit = cm.load_split_ids(ws['split'], ec.PART_TRAIN) | cm.load_split_ids(ws['split'], ec.PART_VAL)
+    ec.load_demo_module()
+    for k, v in e34_flow['frozen']['variants'].items():
+        m = joblib.load(out / v['model_file'])['model']
+        used = set(s for b in m.bag_stars for s in b)
+        assert used <= fit
+        assert not used & test_ids
+        assert not used & calib
+
+
+def test_flow_guard_refusals(e34_flow):
+    assert 'не закоммичен' in e34_flow['refusal_uncommitted']
+    assert 'уже раскрыт' in e34_flow['refusal_rerun']
+    assert 'sha256' in e34_flow['refusal_hash']
+    assert 'не чистое' in e34_flow['refusal_dirty']
+    assert len(e34_flow['guard_ok']) == 40
+
+
+def test_flow_freeze_is_reproducible(e34_flow, tmp_path):
+    import e34_freeze
+    ws = e34_flow['ws']
+    out2 = tmp_path / 'again'
+    e34_freeze.main(['--run-dir', str(ws['run']), '--split-dir', str(ws['split']), '--out-dir', str(out2), '--n-boot', '20'])
+    a = json.loads((e34_flow['out'] / cm.FROZEN_FILE).read_text(encoding='utf-8'))
+    b = json.loads((out2 / cm.FROZEN_FILE).read_text(encoding='utf-8'))
+    assert a == b
+    assert ec.sha256_file(e34_flow['out'] / cm.CALIB_PRED_FILE) == ec.sha256_file(out2 / cm.CALIB_PRED_FILE)
