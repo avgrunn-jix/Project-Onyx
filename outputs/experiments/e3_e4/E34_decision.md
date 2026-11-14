@@ -56,3 +56,86 @@ Split-conformal по калибровочной части. Оценка нес�
 ## Порядок раскрытия теста
 
 experiments/e34_test.py читает файл номеров тестовых звёзд только после проверки: этот файл закоммичен, рабочее дерево по нему и по e34_frozen.json чистое, sha256 сохранённых моделей совпадают с записанными в e34_frozen.json. Тест раскрывается один раз; повторный запуск помечается как «повторно, после просмотра теста».
+
+## Результаты на калибровочной части (дописаны расчётом)
+
+Подгонка: 388 сигналов на 343 звёздах (CONFIRMED 178, FALSE POSITIVE 210). Калибровочная часть: 85 сигналов на 78 звёздах (CONFIRMED 38, FALSE POSITIVE 47). Звёзды подгонки и калибровки не пересекаются.
+
+Гиперпараметры A0 (из E2): `{"colsample_bytree": 0.5, "learning_rate": 0.04628518674713462, "min_child_samples": 10, "n_estimators": 400, "num_leaves": 4, "reg_lambda": 1.0, "subsample": 0.85}`. Повторный подбор на обучающей части дал те же значения.
+
+Межмодельный разброс s на калибровке: медиана 0,004, 90-й перцентиль 0,176, максимум 0,271.
+
+### Пороги основной системы A0
+
+- (а) доля ошибок среди принятых ≤ 0,10 по верхней границе 95% интервала Уилсона: t₊ = 0,95, t₋ = 0,25, s₀ = 0,20; принято 73 из 85 (CANDIDATE 30, FALSE 43), ошибок 2; охват 0,859 (0,783; 0,932) (бутстреп по звёздам); точность на принятых 0,973 (Уилсон 0,905; 0,992; бутстреп по звёздам 0,930; 1,000); верхняя граница Уилсона доли ошибок 0,095; троек, удовлетворяющих критерию: 160.
+- (б) доля ошибок среди принятых ≤ 0,05 по верхней границе 95% интервала Уилсона: **цель на калибровочной части недостижима** — ни одна тройка сетки не удовлетворяет критерию; запасные пороги не подставляются, на тесте будет только кривая «риск–охват».
+- (в) доля ошибок среди принятых ≤ 0,10 по точечной оценке: t₊ = 0,50, t₋ = 0,50, s₀ = 0,30; принято 85 из 85 (CANDIDATE 39, FALSE 46), ошибок 7; охват 1,000 (1,000; 1,000) (бутстреп по звёздам); точность на принятых 0,918 (Уилсон 0,840; 0,960; бутстреп по звёздам 0,852; 0,966); верхняя граница Уилсона доли ошибок 0,160; троек, удовлетворяющих критерию: 600.
+
+**Оговорка.** Пороги выбраны перебором 600 троек на 85 сигналах (78 звёздах) и проверены на тех же сигналах, поэтому охват и точность на калибровке оптимистичны (выбор по максимуму на малой выборке); несмещённая оценка — только тестовая часть. Интервал Уилсона считает сигналы независимыми, хотя часть звёзд даёт несколько сигналов.
+
+### Конформный вариант A0
+
+| Вариант | α | q̂ (класс 0 / класс 1) | Охват множеств на калибровке | Одноэлементных | Ошибок среди одноэлементных | Пустых / двухэлементных |
+|---|---|---|---|---|---|---|
+| общий | 0,10 | 0,4770 / 0,4770 | 0,918 | 85 из 85 | 7 | 0 / 0 |
+| общий | 0,05 | 0,7921 / 0,7921 | 0,965 | 75 из 85 | 3 | 0 / 10 |
+| по классам (Mondrian) | 0,10 | 0,6568 / 0,5439 | 0,941 | 80 из 85 | 5 | 0 / 5 |
+| по классам (Mondrian) | 0,05 | 0,9292 / 0,9470 | 0,988 | 66 из 85 | 1 | 0 / 19 |
+
+На калибровочной части охват множеств не ниже 1 − α по построению; проверка — на тесте.
+
+### Калибровочная диаграмма A0 на калибровочной части (5 корзин)
+
+| Корзина p_mean | Средняя оценка | Доля класса 1 | Число сигналов |
+|---|---|---|---|
+| 0.0–0.2 | 0.011 | 0.024 | 41 |
+| 0.2–0.4 | 0.213 | 0.000 | 2 |
+| 0.4–0.6 | 0.492 | 0.750 | 4 |
+| 0.6–0.8 | 0.718 | 0.600 | 5 |
+| 0.8–1.0 | 0.985 | 0.939 | 33 |
+
+Оценка Брайера на калибровке: 0,061. Перекалибровка не выполнялась. Рисунок: reliability_calib.png.
+
+### Абляции: пороги по цели (а) на калибровочной части
+
+| Вариант | Признаков | Удалены | Пороги (t₊ / t₋ / s₀) | Охват на калибровке | Точность на принятых | Гиперпараметры |
+|---|---|---|---|---|---|---|
+| A0 полная | 38 | — | 0,95 / 0,25 / 0,20 | 0,859 (73/85) | 0,973 | `{"colsample_bytree": 0.5, "learning_rate": 0.04628518674713462, "min_child_samples": 10, "n_estimators": 400, "num_leaves": 4, "reg_lambda": 1.0, "subsample": 0.85}` |
+| A1 без transit_count и gap_fraction (GEOMETRY_COLS) | 36 | transit_count, gap_fraction | 0,95 / 0,25 / 0,20 | 0,859 (73/85) | 0,973 | `{"colsample_bytree": 0.5, "learning_rate": 0.04628518674713462, "min_child_samples": 10, "n_estimators": 400, "num_leaves": 4, "reg_lambda": 1.0, "subsample": 0.85}` |
+| A2 без bls_period_d | 37 | bls_period_d | 0,95 / 0,25 / 0,20 | 0,859 (73/85) | 0,973 | `{"colsample_bytree": 0.5, "learning_rate": 0.04628518674713462, "min_child_samples": 10, "n_estimators": 400, "num_leaves": 4, "reg_lambda": 1.0, "subsample": 0.85}` |
+| A3 без центроидных (CENTROID_COLS) | 34 | centroid_shift_col_sigma, centroid_shift_row_sigma, centroid_shift_total_sigma, centroid_shift_total_arcsec | 0,95 / 0,10 / 0,10 | 0,682 (58/85) | 0,983 | `{"colsample_bytree": 0.5, "learning_rate": 0.04628518674713462, "min_child_samples": 10, "n_estimators": 400, "num_leaves": 4, "reg_lambda": 1.0, "subsample": 0.85}` |
+| A4 без вторичного затмения и чёт-нечёт (SECONDARY_COLS) | 33 | secondary_depth_ppm, secondary_z, secondary_phase, odd_even_depth_diff_ppm, odd_even_z | 0,95 / 0,20 / 0,20 | 0,824 (70/85) | 0,971 | `{"colsample_bytree": 0.5, "learning_rate": 0.170110026976697, "min_child_samples": 20, "n_estimators": 100, "num_leaves": 4, "reg_lambda": 1.0, "subsample": 0.85}` |
+| A5 без центроидных признаков, вторичного затмения и чёт-нечёт | 29 | centroid_shift_col_sigma, centroid_shift_row_sigma, centroid_shift_total_sigma, centroid_shift_total_arcsec, secondary_depth_ppm, secondary_z, secondary_phase, odd_even_depth_diff_ppm, odd_even_z | цель недостижима | — | — | `{"colsample_bytree": 0.5, "learning_rate": 0.170110026976697, "min_child_samples": 20, "n_estimators": 100, "num_leaves": 4, "reg_lambda": 1.0, "subsample": 0.85}` |
+| A6 без звёздных признаков (STAR_FEATURE_COLS) | 27 | star_teff, star_radius, star_logg, flux_std_ppm, flux_mad_ppm, flux_skew, flux_kurtosis, cdpp_ppm, pointwise_scatter_ppm, autocorr_max, ls_peak_power | 0,90 / 0,45 / 0,30 | 0,882 (75/85) | 0,973 | `{"colsample_bytree": 0.5, "learning_rate": 0.04628518674713462, "min_child_samples": 10, "n_estimators": 400, "num_leaves": 4, "reg_lambda": 1.0, "subsample": 0.85}` |
+| A7 минимальный независимый набор (A5 + A1 + A2) | 26 | centroid_shift_col_sigma, centroid_shift_row_sigma, centroid_shift_total_sigma, centroid_shift_total_arcsec, secondary_depth_ppm, secondary_z, secondary_phase, odd_even_depth_diff_ppm, odd_even_z, transit_count, gap_fraction, bls_period_d | цель недостижима | — | — | `{"colsample_bytree": 0.5, "learning_rate": 0.04628518674713462, "min_child_samples": 10, "n_estimators": 400, "num_leaves": 4, "reg_lambda": 1.0, "subsample": 0.85}` |
+
+Полные списки оставшихся признаков каждого варианта — в e34_frozen.json (variants.*.features).
+
+### Эталоны
+
+- (1) всегда класс большинства: класс FALSE POSITIVE, p = 0,459.
+- (2) один признак: centroid_shift_total_sigma (ориентированный ROC-AUC на подгонке 0,913, направление «<»), порог p = 0,5 при centroid_shift_total_sigma < 5,21339.
+- (3) логистическая регрессия (4 признака): признаки bls_depth_snr, bls_depth_ppm, bls_period_d, centroid_shift_total_sigma.
+- (4) текущая система: ансамбль XGBoost: 20 моделей.
+- (5) одиночный LightGBM (справочно): гиперпараметры E2.
+
+### Важность признаков A0 (средний |SHAP|, сигналы «обучение + валидация»)
+
+| Место | Признак | Средний модуль SHAP | Доля от суммы |
+|---|---|---|---|
+| 1 | centroid_shift_total_sigma | 0,9011 | 9,4% |
+| 2 | duty_cycle | 0,7612 | 8,0% |
+| 3 | secondary_z | 0,7517 | 7,9% |
+| 4 | centroid_shift_col_sigma | 0,7442 | 7,8% |
+| 5 | centroid_shift_total_arcsec | 0,7219 | 7,6% |
+| 6 | shape_v_u_ratio | 0,6710 | 7,0% |
+| 7 | duration_ratio | 0,6476 | 6,8% |
+| 8 | centroid_shift_row_sigma | 0,6401 | 6,7% |
+| 9 | implied_radius_rjup | 0,4949 | 5,2% |
+| 10 | star_teff | 0,3828 | 4,0% |
+
+TreeExplainer на каждой из 20 моделей бэггинга (лог-шансы), среднее |SHAP| по сигналам подгонки и по моделям. На тестовой части SHAP не считался.
+
+### Хеши
+
+Модели в frozen/ (joblib, в git не входят), sha256 записаны в e34_frozen.json. Предсказания p̂ и s на калибровке: e34_calib_predictions.csv, sha256 `3aef59b6f3df936446b220ba4b76fbef244eecc0df9cf8ae4663b9bc6a2fd5c0`.
