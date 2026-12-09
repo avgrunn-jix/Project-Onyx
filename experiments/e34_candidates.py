@@ -32,11 +32,11 @@ def main(argv=None):
     warnings.filterwarnings('ignore')
     out = Path(args.out_dir)
     try:
-        frozen, decision_commit = et.guard(out, args.repo_root)
+        frozen, decision_commit = et.guard(out, args.repo_root, args.split_dir, args.run_dir)
     except et.GuardError as exc:
         raise SystemExit('e34_candidates.py отказывается работать: ' + str(exc))
     feat_path = ec.features_dir(args.run_dir) / 'features_demo.csv'
-    if ec.sha256_file(feat_path) != frozen['data']['features_sha256']:
+    if not ec.hash_matches(feat_path, frozen['data']['features_sha256']):
         raise SystemExit('файл признаков отличается от замороженного')
     features = ec.read_features(feat_path)
     cand = cm.sort_signals(features[ec.candidate_mask(features)].copy())

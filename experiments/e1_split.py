@@ -36,6 +36,9 @@ ROLE_UNMARKED = 'неразмеченная'
 ROLE_FAILED = 'сбой'
 ROLE_SHOWCASE = 'витринная система'
 STRATA = ('только CONFIRMED', 'только FALSE POSITIVE', 'оба класса')
+EC_FLAG_COL = 'koi_fpflag_ec'
+EC_PERIOD_TOL = 0.001
+EC_PHASE_TOL = 0.05
 BALANCE_COLS = [('bls_period_d', 'период, сут'), ('bls_depth_ppm', 'глубина, ppm'), ('bls_depth_snr', 'bls_depth_snr'), ('n_transits_observed', 'число наблюдённых транзитов'), ('transit_count', 'transit_count')]
 PURPOSE = {
     ec.PART_TRAIN: 'обучение семейств и подбор гиперпараметров (E2, вложенная проверка)',
@@ -98,24 +101,95 @@ def sort_ids(ids):
     return sorted(ids, key=lambda s: (len(str(s)), str(s)))
 
 
-def stratified_split(star_strata, seed, fractions):
+def ephemeris_clusters(features, showcase_id=ec.SHOWCASE_ID, period_tol=EC_PERIOD_TOL, phase_tol=EC_PHASE_TOL):
+    need = ['bls_period_d', 'bls_epoch', EC_FLAG_COL]
+    if any(c not in features.columns for c in need):
+        return []
+    lab = features[ec.labeled_mask(features, showcase_id)]
+    recs = []
+    for _, r in lab.iterrows():
+        per, t0 = pd.to_numeric(r['bls_period_d'], errors='coerce'), pd.to_numeric(r['bls_epoch'], errors='coerce')
+        flag = pd.to_numeric(r[EC_FLAG_COL], errors='coerce')
+        if not (np.isfinite(per) and per > 0 and np.isfinite(t0)):
+            continue
+        recs.append((str(r['target_id']), str(r['signal_id']), float(per), float(t0), bool(np.isfinite(flag) and flag == 1)))
+    recs.sort(key=lambda t: t[2])
+    parent = {}
+
+    def find(a):
+        parent.setdefault(a, a)
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    links = {}
+    for i, (ti, si, pi, ei, fi) in enumerate(recs):
+        for tj, sj, pj, ej, fj in recs[i + 1:]:
+            if pj - pi > period_tol * pj:
+                break
+            if ti == tj or not (fi or fj):
+                continue
+            if abs(float(ec.wrapped_phase(ej, pi, ei))) > phase_tol:
+                continue
+            ra, rb = find(ti), find(tj)
+            if ra != rb:
+                parent[ra] = rb
+            for t, sid, per in ((ti, si, pi), (tj, sj, pj)):
+                links.setdefault(t, {})[sid] = per
+    groups = {}
+    for t in list(parent):
+        groups.setdefault(find(t), set()).add(t)
+    out = []
+    for members in groups.values():
+        if len(members) < 2:
+            continue
+        ms = sort_ids(members)
+        sigs = sorted(sid for t in ms for sid in links.get(t, {}))
+        pers = [per for t in ms for per in links.get(t, {}).values()]
+        out.append({'stars': ms, 'signals': sigs, 'period_d_median': float(np.median(pers)) if pers else float('nan')})
+    out.sort(key=lambda c: (len(c['stars'][0]), c['stars'][0]))
+    return out
+
+
+def combine_strata(values):
+    vals = set(values)
+    if STRATA[2] in vals or (STRATA[0] in vals and STRATA[1] in vals):
+        return STRATA[2]
+    return next(iter(vals))
+
+
+def stratified_split(star_strata, seed, fractions, clusters=None):
     rng = np.random.RandomState(seed)
+    member_of = {}
+    for cl in clusters or []:
+        ms = sort_ids([m for m in (cl['stars'] if isinstance(cl, dict) else cl) if m in star_strata])
+        if len(ms) > 1:
+            for m in ms:
+                member_of[m] = ms
+    units = {}
+    for s in star_strata:
+        ms = member_of.get(s, [s])
+        units[ms[0]] = ms
+    unit_stratum = {rep: combine_strata(star_strata[m] for m in ms) for rep, ms in units.items()}
     assign = {}
     for stratum in STRATA:
-        stars = sort_ids([s for s, st in star_strata.items() if st == stratum])
-        if not stars:
+        reps = sort_ids([r for r, st in unit_stratum.items() if st == stratum])
+        if not reps:
             continue
-        perm = [stars[i] for i in rng.permutation(len(stars))]
-        counts = allocate_counts(len(stars), fractions)
+        perm = [reps[i] for i in rng.permutation(len(reps))]
+        counts = allocate_counts(sum(len(units[r]) for r in reps), fractions)
+        edges = np.cumsum(counts)
         pos = 0
-        for part, k in zip(ec.PARTS, counts):
-            for s in perm[pos:pos + k]:
+        for r in perm:
+            part = ec.PARTS[min(int(np.searchsorted(edges, pos, side='right')), len(ec.PARTS) - 1)]
+            for s in units[r]:
                 assign[s] = part
-            pos += k
+            pos += len(units[r])
     return assign
 
 
-def build_star_table(features, diag, failed_ids, seed, fractions, showcase_id=ec.SHOWCASE_ID):
+def build_star_table(features, diag, failed_ids, seed, fractions, showcase_id=ec.SHOWCASE_ID, clusters=None):
     lab = features[ec.labeled_mask(features, showcase_id)]
     cand = features[ec.candidate_mask(features, showcase_id)]
     n_pos = lab[lab['label'] == ec.LABEL_POS].groupby('target_id').size()
@@ -126,7 +200,9 @@ def build_star_table(features, diag, failed_ids, seed, fractions, showcase_id=ec
     for tid in sort_ids(set(lab['target_id'])):
         p, q = int(n_pos.get(tid, 0)), int(n_neg.get(tid, 0))
         strata[tid] = STRATA[2] if p and q else (STRATA[0] if p else STRATA[1])
-    assign = stratified_split(strata, seed, fractions)
+    if clusters is None:
+        clusters = ephemeris_clusters(features, showcase_id)
+    assign = stratified_split(strata, seed, fractions, clusters)
     rows = []
     for _, d in diag.iterrows():
         tid = str(d['target_id'])
@@ -276,7 +352,7 @@ def table1_md(lab, stars):
     rows.append({'Подмножество': 'итого', 'Звёзд': lab['target_id'].nunique(), 'Положительных': int(lab['y'].sum()), 'Отрицательных': int((1 - lab['y']).sum()), 'Назначение': 'размеченные сигналы MATCHED без Kepler-80 и без CANDIDATE'})
     n_test = int((lab['part'] == ec.PART_TEST).sum())
     text = ec.heading(1, 'Таблица 1. Разбиение размеченных сигналов по звёздам')
-    text += 'Положительные — сигналы CONFIRMED, отрицательные — FALSE POSITIVE (только MATCHED). Звезда целиком в одной части; доли 50/15/15/20 % считаются по числу звёзд с размеченными сигналами, seed 42, стратификация по составу звезды (только CONFIRMED / только FALSE POSITIVE / оба класса).\n\n'
+    text += 'Положительные — сигналы CONFIRMED, отрицательные — FALSE POSITIVE (только MATCHED). Звезда целиком в одной части; доли 50/15/15/20 % считаются по числу звёзд с размеченными сигналами, seed 42, стратификация по составу звезды (только CONFIRMED / только FALSE POSITIVE / оба класса); звёзды с общими эфемеридами (koi_fpflag_ec = 1, совпадение периода и фазы) объединены в кластеры, и каждый кластер целиком попадает в одну часть.\n\n'
     text += ec.md_table(pd.DataFrame(rows))
     text += f"\nСигналов в отложенном тесте: {n_test}. Это меньше желаемых «нескольких сотен»: интервалы итоговых метрик на тесте будут широкими.\n"
     text += f"\nCANDIDATE-сигналы ({int(stars['CANDIDATE'].sum())}) и Kepler-80 (4 сигнала) в таблицу не входят.\n"
@@ -298,17 +374,17 @@ def rel_path(path):
         return str(path).replace(chr(92), '/')
 
 
-def provenance(run_dir, seed, fractions, flow, out_dir):
+def provenance(run_dir, seed, fractions, flow, out_dir, clusters=None, stars=None):
     files = {}
     for name, sub in INPUT_FILES:
         p = input_path(run_dir, name, sub)
-        files[rel_path(p)] = {'sha256': ec.sha256_file(p), 'lines': ec.count_lines(p), 'bytes': p.stat().st_size}
+        files[rel_path(p)] = {'sha256': ec.sha256_file_norm(p), 'lines': ec.count_lines(p), 'bytes': p.stat().st_size}
     labels = ec.ROOT / 'data' / 'labels' / 'kepler_labels.csv'
     ldf = pd.read_csv(labels)
     log = git_out(['log', '-1', '--format=%H|%aI', '--', 'data/labels/kepler_labels.csv']).split('|')
     split_files = {}
     for name in [ec.SPLIT_STARS_FILE, TEST_IDS_FILE, CALIB_IDS_FILE, 'e1_signal_registry.csv', ec.FEATURE_LIST_FILE]:
-        split_files[name] = ec.sha256_file(Path(out_dir) / name)
+        split_files[name] = ec.sha256_file_norm(Path(out_dir) / name)
     f = ec.read_features(ec.features_dir(run_dir) / 'features_demo.csv')
     return {
         'created_utc': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
@@ -322,12 +398,23 @@ def provenance(run_dir, seed, fractions, flow, out_dir):
             'path': 'data/labels/kepler_labels.csv', 'source': 'NASA Exoplanet Archive, таблица cumulative (KOI)',
             'access_date_note': 'дата последнего коммита файла в git; архив не запрашивался',
             'last_commit': log[0] if log else '', 'last_commit_date': log[1] if len(log) > 1 else '',
-            'sha256_working_copy': ec.sha256_file(labels), 'rows': int(len(ldf)), 'columns': list(ldf.columns),
+            'sha256_working_copy': ec.sha256_file_norm(labels), 'rows': int(len(ldf)), 'columns': list(ldf.columns),
             'dispositions': {str(k): int(v) for k, v in ldf['label'].value_counts().items()},
         },
-        'flow': flow, 'outputs_sha256': split_files, 'packages': ec.package_versions(),
+        'flow': flow, 'outputs_sha256': split_files, 'hash_method': 'sha256_file_norm: для .csv/.json/.md/.txt/.py окончания строк CRLF приводятся к LF, остальные файлы побайтно',
+        'ephemeris_clusters': cluster_records(clusters or [], stars), 'packages': ec.package_versions(),
         'showcase_excluded': {'target_id': ec.SHOWCASE_ID, 'reason': 'витринная система'},
     }
+
+
+def cluster_records(clusters, stars=None):
+    part_of = dict(zip(stars['target_id'], stars['часть_полная'])) if stars is not None else {}
+    recs = []
+    for cl in clusters:
+        parts = sorted(set(part_of.get(t, '') for t in cl['stars']))
+        recs.append({'stars': list(cl['stars']), 'signals': list(cl['signals']), 'period_d_median': cl['period_d_median'], 'parts': parts, 'part': parts[0] if len(parts) == 1 else ''})
+    return {'rule': f"звёзды с размеченными сигналами, совпадающими по bls_period_d в пределах {EC_PERIOD_TOL:.1%} и по фазе bls_epoch в пределах {EC_PHASE_TOL:.0%} периода, если хотя бы у одного сигнала пары {EC_FLAG_COL} = 1; связные компоненты целиком в одной части",
+            'n_clusters': len(recs), 'n_stars': int(sum(len(r['stars']) for r in recs)), 'clusters': recs}
 
 
 def load_diag(run_dir):
@@ -347,7 +434,8 @@ def run(run_dir, out_dir, seed=ec.SEED, fractions=FRACTIONS, identity_check=True
     features = ec.read_features(fd / 'features_demo.csv')
     diag = load_diag(run_dir)
     failed = pd.read_csv(fd / 'features_demo_failed.csv', dtype={'target_id': str})
-    stars = build_star_table(features, diag, set(failed['target_id']), seed, fractions)
+    clusters = ephemeris_clusters(features)
+    stars = build_star_table(features, diag, set(failed['target_id']), seed, fractions, clusters=clusters)
     public = stars.copy()
     public['часть'] = public['часть_полная'].map(public_part)
     public = public.drop(columns=['часть_полная'])
@@ -364,7 +452,7 @@ def run(run_dir, out_dir, seed=ec.SEED, fractions=FRACTIONS, identity_check=True
     write_csv(bal, out_dir / 'e1_balance.csv')
     ec.write_text(out_dir / 'e1_balance.md', balance_md(bal, lab))
     ec.write_text(out_dir / 'table1.md', table1_md(lab, stars))
-    prov = provenance(run_dir, seed, list(fractions), flow, out_dir)
+    prov = provenance(run_dir, seed, list(fractions), flow, out_dir, clusters, stars)
     ec.write_json(out_dir / 'e1_provenance.json', prov)
     return stars, registry, lab
 
