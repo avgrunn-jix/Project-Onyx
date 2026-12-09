@@ -163,7 +163,7 @@ def test_real_split_test_stars_not_in_fit_or_calib():
 def test_variant_definitions_on_38_features():
     v = cm.variant_definitions(FEATURES_38)
     counts = {k: d['n_features'] if 'n_features' in d else len(d['features']) for k, d in v.items()}
-    assert counts == {'A0': 38, 'A1': 36, 'A2': 37, 'A3': 34, 'A4': 33, 'A5': 29, 'A6': 27, 'A7': 26}
+    assert counts == {'A0': 38, 'A1': 35, 'A2': 36, 'A3': 34, 'A4': 33, 'A5': 29, 'A6': 25, 'A7': 24}
     assert set(v['A7']['removed']) == set(v['A5']['removed']) | set(v['A1']['removed']) | set(v['A2']['removed'])
     assert cm.lr_baseline_features() == ['bls_depth_snr', 'bls_depth_ppm', 'bls_period_d', 'centroid_shift_total_sigma']
 

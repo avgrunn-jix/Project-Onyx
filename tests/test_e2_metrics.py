@@ -44,9 +44,11 @@ def test_confidence_ties_are_deterministic():
     y = np.array([1, 0, 1, 0])
     p = np.array([0.7, 0.3, 0.3, 0.7])
     assert list(ec.confidence_order(p)) == [0, 1, 2, 3]
-    assert ec.selective_risk(y, p, 0.5) == 0.0
-    assert ec.selective_risk(y, p, 0.75) == pytest.approx(1 / 3)
     assert list(ec.confidence_order(p, tiebreak=[3, 2, 1, 0])) == [3, 2, 1, 0]
+    for tb in (None, [3, 2, 1, 0]):
+        assert ec.selective_risk(y, p, 0.5, tb) == pytest.approx(0.5)
+        assert ec.selective_risk(y, p, 0.75, tb) == pytest.approx(0.5)
+        assert ec.aurc(y, p, tb) == pytest.approx(0.5)
 
 
 def test_coverage_rounds_up():

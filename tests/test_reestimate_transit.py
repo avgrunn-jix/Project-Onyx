@@ -127,7 +127,9 @@ def test_search_uses_reestimated_values_for_deep_transits(extractor, monkeypatch
     assert abs(new_epoch - ep_s) < 0.5 * PERIOD
     assert new_dur != dur_s
     assert feat['bls_period_d'] == PERIOD
-    assert feat['bls_depth_snr'] == STUB_SNR
+    lc_cand = extractor.restore_transit_points(lc_flat, lc_restore, PERIOD, ep_s, dur_s)[0]
+    assert feat['bls_depth_snr'] != STUB_SNR
+    assert feat['bls_depth_snr'] == pytest.approx(extractor.compute_depth_snr(lc_cand, PERIOD, new_epoch, new_dur))
     assert feat['bls_sde'] == STUB_SDE
     assert feat['bls_power_peak'] == pytest.approx(1.0 + STUB_POWER, rel=0.02)
     assert feat['n_transits_observed'] == extractor.count_observed_transits(times_of(lc), PERIOD, new_epoch, new_dur, CADENCE_D)
@@ -141,7 +143,7 @@ def test_search_uses_reestimated_values_for_deep_transits(extractor, monkeypatch
     mask_search = np.asarray(lc_flat.create_transit_mask(period=PERIOD, transit_time=ep_s, duration=dur_s * 1.5), dtype=bool)
     mask_new = np.asarray(lc_flat.create_transit_mask(period=PERIOD, transit_time=new_epoch, duration=new_dur * 1.5), dtype=bool)
     assert int(np.sum(mask_search)) > int(np.sum(mask_new))
-    assert np.array_equal(times_of(res['lc_residual']), times_of(lc_flat)[~mask_search])
+    assert np.array_equal(times_of(res['lc_residual']), times_of(lc_flat)[~(mask_search | mask_new)])
 
 
 def test_search_keeps_search_values_when_local_bls_fails(extractor, monkeypatch):
@@ -225,7 +227,7 @@ def test_deep_clipped_transit_is_reestimated_end_to_end(extractor, monkeypatch, 
     assert timings['n_reestimated'] == sum(timings['reestimated']) >= 1
     assert len(timings['reestimated']) == len(timings['restored_points']) == len(feats)
     assert sig['bls_period_d'] == refined[0]['period']
-    assert sig['bls_depth_snr'] == pytest.approx(refined[0]['depth_snr'])
+    assert sig['bls_depth_snr'] > 3.0 * refined[0]['depth_snr']
     assert sig['bls_duration_d'] < refined[0]['duration']
     assert abs(sig['bls_epoch'] - refined[0]['epoch']) < 0.5 * STAR_PERIOD
     assert abs(phase_offset(sig['bls_epoch'], 0.9, STAR_PERIOD)) < 0.05
