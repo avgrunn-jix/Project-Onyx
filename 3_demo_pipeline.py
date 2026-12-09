@@ -28,7 +28,19 @@ from xgboost import XGBClassifier
 import shap
 from onyx_report import format_share, inverted_star_rates, STAR_FEATURE_COLS, SEARCH_MAX_PERIOD_D, SEARCH_MIN_PERIOD_D, ablation_feature_sets, brier_score, build_koi_recovery, ci_text, oriented_auc, reliability_table, summarize_koi_recovery
 from onyx_report import mean_abs_shap_table, top_feature_label, CENTROID_COLS, SECONDARY_COLS, FULL_QUARTERS, ablation_skipped_notes, actual_balance_tables, coverage_precision_table, select_abstention_thresholds, threshold_selection_line
-from onyx_features import COVERAGE_COLS, PipelineVersionError, build_pipeline_version, check_pipeline_version, compute_feature_columns
+from onyx_features import (
+    COVERAGE_COLS,
+    PipelineVersionError,
+    build_pipeline_version,
+    check_pipeline_version,
+    compute_extraction_counts,
+    compute_feature_columns,
+    save_koi_catalog_snapshot,
+    save_targets_manifest,
+    sha256_file_norm,
+    utc_now_iso,
+    write_extraction_manifest,
+)
 from onyx_showcase import render_showcase
 
 plt.rcParams['font.sans-serif'] = ['DejaVu Sans', 'Arial', 'Segoe UI']
@@ -114,9 +126,7 @@ def compute_immutability_hashes(base_dir):
             full_p = os.path.join(root, f)
             rel_p = os.path.relpath(full_p, base_dir)
             try:
-                with open(full_p, 'rb') as fp:
-                    h = hashlib.sha256(fp.read()).hexdigest()
-                hashes[rel_p] = h
+                hashes[rel_p] = sha256_file_norm(full_p)
             except Exception:
                 pass
     return hashes
@@ -876,8 +886,11 @@ def main():
     parser.add_argument('--allow-legacy', action='store_true', help='Resume extraction into a features file whose pipeline_version differs or is missing, with a warning.')
     parser.add_argument('--inverted-control', action='store_true', help='Pass --inverted-control to the extractor: also search 2 - flux of each processed light curve and write features_demo*_inverted.csv.')
     parser.add_argument('--balance-halves', action='store_true', help='Trim the four star groups to the size of the smallest one (previous behaviour).')
+    parser.add_argument('--checkpoint-every', type=int, default=250)
     parser.add_argument('--verbose', action='store_true', help='Print detailed output to the console instead of the progress bar.')
     args = parser.parse_args()
+    demo_utc_started_at = utc_now_iso()
+    demo_cli_args = list(sys.argv[1:])
     global _console, _logger, _verbose
     onyx_console.set_verbose_env(args.verbose)
     _verbose = onyx_console.is_verbose(args.verbose)
@@ -995,6 +1008,17 @@ def main():
         with open(targets_demo_file, 'w', encoding='utf-8') as f:
             for sid in all_selected_stars:
                 f.write(f"{sid}\n")
+        save_koi_catalog_snapshot(labels_df, out_dir)
+        planned_group_map = plan_group_map(tr_marked, ctrl_marked, tr_unmarked, ctrl_unmarked)
+        manifest_rows = [
+            {
+                'target_id': str(sid),
+                'star_type': planned_group_map.get(str(sid), ('MARKED' if sid in marked_ids else 'UNMARKED', ''))[0],
+                'split': planned_group_map.get(str(sid), ('', ''))[1].lower(),
+            }
+            for sid in all_selected_stars
+        ]
+        save_targets_manifest(manifest_rows, out_dir)
 
     features_demo_csv = os.path.join(out_dir, f"features_demo{file_suffix}.csv")
     failed_csv = os.path.join(out_dir, f"features_demo{file_suffix}_failed.csv")
@@ -1016,6 +1040,8 @@ def main():
         targets_to_run = [sid for sid in all_selected_stars if sid not in already_done_stars]
         emit(f"\nСостояние выборки перед извлечением: всего по плану {len(all_selected_stars)} звёзд, уже обработано ранее: {len(all_selected_stars) - len(targets_to_run)}, осталось обработать: {len(targets_to_run)}")
 
+    extraction_utc_started_at = demo_utc_started_at
+    extraction_utc_finished_at = None
     if len(targets_to_run) > 0:
         try:
             ver_note = check_pipeline_version(features_demo_csv, pipeline_ver, allow_legacy=args.allow_legacy)
@@ -1041,7 +1067,8 @@ def main():
             '--flatten-days', str(args.flatten_days),
             '--max-signals', str(args.max_signals),
             '--cache-dir', args.cache_dir,
-            '--min-free-gb', str(args.min_free_gb)
+            '--min-free-gb', str(args.min_free_gb),
+            '--checkpoint-every', str(args.checkpoint_every),
         ]
         if args.quick:
             cmd_ext.append('--quick')
@@ -1053,7 +1080,9 @@ def main():
             cmd_ext.append('--inverted-control')
         emit(f"Запуск извлечения признаков для {len(targets_to_run)} звёзд...")
         phase('extracting features')
+        extraction_utc_started_at = utc_now_iso()
         run_child(cmd_ext, check=True)
+        extraction_utc_finished_at = utc_now_iso()
         annotate_failed_table(failed_csv, plan_group_map(tr_marked, ctrl_marked, tr_unmarked, ctrl_unmarked))
 
     if not os.path.exists(features_demo_csv) or os.path.getsize(features_demo_csv) == 0:
@@ -1237,6 +1266,27 @@ def main():
     df_diag_md = pd.DataFrame(diag_rows_md)
     diag_csv_out = os.path.join(out_dir, f"diagnostics_stars{out_suffix}.csv")
     df_diag_csv.to_csv(diag_csv_out, index=False, encoding='utf-8')
+    if not args.report_only:
+        manifest_finished_at = extraction_utc_finished_at if extraction_utc_finished_at is not None else utc_now_iso()
+        candidate_artifacts = [
+            os.path.join(out_dir, 'koi_catalog_snapshot.csv'),
+            os.path.join(out_dir, 'targets_manifest.csv'),
+            features_demo_csv,
+            diag_source_csv,
+            diag_csv_out,
+            failed_csv,
+            inverted_csv,
+        ]
+        manifest_counts = compute_extraction_counts(len(all_selected_stars), features_demo_csv, diag_source_csv, failed_csv)
+        write_extraction_manifest(
+            out_dir,
+            pipeline_ver,
+            extraction_utc_started_at,
+            manifest_finished_at,
+            demo_cli_args,
+            manifest_counts,
+            candidate_artifacts,
+        )
 
     df_features['target_bin'] = df_features['label'].apply(lambda x: 1 if str(x).upper() in ['CONFIRMED', 'CANDIDATE'] else 0)
     coverage_cols = list(COVERAGE_COLS)

@@ -9,7 +9,17 @@ import time
 import warnings
 
 import onyx_console
-from onyx_features import PipelineVersionError, build_pipeline_version, check_pipeline_version
+from onyx_features import (
+    PipelineVersionError,
+    build_pipeline_version,
+    check_pipeline_version,
+    compute_extraction_counts,
+    save_koi_catalog_snapshot,
+    save_targets_manifest,
+    utc_now_iso,
+    write_checkpoint_progress,
+    write_extraction_manifest,
+)
 onyx_console.setup_warnings()
 
 os.environ['OMP_NUM_THREADS'] = '1'
@@ -1009,6 +1019,7 @@ def init_worker(sem, clip_upward=None, resolve_aliases=None, clip_isolated=None,
         RESTORE_TRANSIT_POINTS = bool(restore_transits)
 
 MAX_FAILED_ATTEMPTS = 3
+DEFAULT_CHECKPOINT_EVERY = 250
 DISK_WAIT_MAX_S = 600.0
 DISK_WAIT_INTERVAL_S = 30.0
 EMERGENCY_TIMEOUT_FACTOR = 3.0
@@ -1770,8 +1781,11 @@ def main():
     parser.add_argument('--clip-isolated', action='store_true', help='[EXPERIMENTAL] Robust clipping (median and MAD) that removes upward outliers and isolated downward outliers but keeps dips of two or more consecutive points. Default is symmetric 5-sigma clipping. Can produce false periods from multi-point downward artifacts.')
     parser.add_argument('--no-restore-transit-points', action='store_true', help='Do not return downward points removed by clipping into the transit windows of each found signal and do not re-estimate duration, epoch and depth on the restored curve. Without restoration the transit count, depth and signal features are measured on the clipped light curve.')
     parser.add_argument('--no-resolve-aliases', action='store_true')
+    parser.add_argument('--checkpoint-every', type=int, default=DEFAULT_CHECKPOINT_EVERY)
     parser.add_argument('--verbose', action='store_true', help='Print detailed per-star output to the console instead of the progress bar.')
     args = parser.parse_args()
+    utc_started_at = utc_now_iso()
+    cli_args = list(sys.argv[1:])
     if args.clip_upward_only and args.clip_isolated:
         parser.error('--clip-upward-only and --clip-isolated cannot be used together')
     onyx_console.set_verbose_env(args.verbose)
@@ -1881,6 +1895,9 @@ def main():
         npz_del = os.path.join(os.path.dirname(args.output) or base_outputs, 'folded_curves.npz')
         if os.path.exists(npz_del):
             os.remove(npz_del)
+        ckpt_del = os.path.join(os.path.dirname(args.output) or '.', 'checkpoints', 'checkpoint_progress.json')
+        if os.path.exists(ckpt_del):
+            os.remove(ckpt_del)
 
     def purge_cache():
         cache_dir = os.path.expanduser('~/.lightkurve/cache')
@@ -1893,7 +1910,8 @@ def main():
     with open(os.path.join('logs', 'disk_usage.log'), 'a', encoding='utf-8') as f:
         f.write(f'Start: {free_start / 1024**3:.2f} GB free\n')
 
-    labels_df = fetch_labels(args.mission)
+    labels_df_raw = fetch_labels(args.mission)
+    labels_df = labels_df_raw
 
     if args.inject:
         all_tids = labels_df['target_id'].unique().tolist()
@@ -2073,6 +2091,30 @@ def main():
         np.random.shuffle(target_ids)
         target_ids = target_ids[:args.limit]
 
+    run_out_dir = os.path.dirname(args.output) or '.'
+    koi_snapshot_csv = os.path.join(run_out_dir, 'koi_catalog_snapshot.csv')
+    targets_manifest_csv = os.path.join(run_out_dir, 'targets_manifest.csv')
+    if not resume or not os.path.exists(koi_snapshot_csv) or os.path.getsize(koi_snapshot_csv) == 0:
+        save_koi_catalog_snapshot(labels_df_raw, run_out_dir)
+    known_koi_ids = set(labels_df['target_id'].dropna().astype(str).unique())
+    if not os.path.exists(targets_manifest_csv) or os.path.getsize(targets_manifest_csv) == 0 or not resume:
+        manifest_rows = [
+            {
+                'target_id': str(tid),
+                'star_type': 'MARKED' if str(tid) in known_koi_ids else 'UNMARKED',
+                'split': '',
+            }
+            for tid in target_ids
+        ]
+        save_targets_manifest(manifest_rows, run_out_dir)
+        n_planned_manifest = len(target_ids)
+    else:
+        try:
+            df_tm = pd.read_csv(targets_manifest_csv, usecols=['target_id'], dtype=str)
+            n_planned_manifest = max(len(df_tm), len(target_ids))
+        except Exception:
+            n_planned_manifest = len(target_ids)
+
     processed_ids = set()
     if resume:
         if os.path.exists(diag_csv) and os.path.getsize(diag_csv) > 0:
@@ -2242,6 +2284,16 @@ def main():
                     print(progress_msg, flush=True)
                 logger.info(progress_msg)
                 console.advance(ok=not err, duration=elapsed)
+                if args.checkpoint_every > 0 and completed_stars % args.checkpoint_every == 0:
+                    write_checkpoint_progress(
+                        run_out_dir,
+                        completed_stars,
+                        len(processed_ids) + success_count,
+                        skip_count,
+                        args.output,
+                        diag_csv=diag_csv,
+                        failed_csv=failed_csv,
+                    )
 
                 try:
                     next_t = next(task_iter)
@@ -2272,6 +2324,16 @@ def main():
                     print(progress_msg, flush=True)
                 logger.info(progress_msg)
                 console.advance(ok=False, duration=emerg_elapsed)
+                if args.checkpoint_every > 0 and completed_stars % args.checkpoint_every == 0:
+                    write_checkpoint_progress(
+                        run_out_dir,
+                        completed_stars,
+                        len(processed_ids) + success_count,
+                        skip_count,
+                        args.output,
+                        diag_csv=diag_csv,
+                        failed_csv=failed_csv,
+                    )
                 try:
                     next_t = next(task_iter)
                     next_f = executor.submit(process_star_task, star_starts, *next_t)
@@ -2376,6 +2438,27 @@ def main():
         summary_avg = f"Stage averages per star: download {avg_dl:.1f}s | stitch & detrend {avg_stitch:.1f}s | BLS {avg_bls:.1f}s | features {avg_feats:.1f}s | total {avg_tot:.1f}s"
     else:
         summary_avg = ''
+
+    utc_finished_at = utc_now_iso()
+    candidate_artifacts = [
+        koi_snapshot_csv,
+        targets_manifest_csv,
+        args.output,
+        diag_csv,
+        os.path.join(run_out_dir, 'diagnostics_stars.csv'),
+        failed_csv,
+        inverted_csv,
+    ]
+    manifest_counts = compute_extraction_counts(n_planned_manifest, args.output, diag_csv, failed_csv)
+    write_extraction_manifest(
+        run_out_dir,
+        pipeline_ver,
+        utc_started_at,
+        utc_finished_at,
+        cli_args,
+        manifest_counts,
+        candidate_artifacts,
+    )
 
     summary = ['', '=' * 40, f"Done in {onyx_console.fmt_time(console.elapsed())}", f"Processed: {success_count} | Already done (skipped): {len(processed_ids)} | Failed: {skip_count}"]
     if skip_count > 0:

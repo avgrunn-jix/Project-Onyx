@@ -63,6 +63,7 @@ def main():
     parser.add_argument('--target-precision', type=float, default=0.90)
     parser.add_argument('--threshold-criterion', choices=['point', 'wilson'], default='point', help='[demo] How abstention thresholds must reach --target-precision on out-of-fold predictions: point or wilson (lower bound of the 95%% Wilson interval).')
     parser.add_argument('--min-depth-ppm', type=float, default=30.0)
+    parser.add_argument('--checkpoint-every', type=int, default=250)
     parser.add_argument('--verbose', action='store_true', help='Print detailed output to the console instead of the progress bar.')
     args = parser.parse_args()
     onyx_console.set_verbose_env(args.verbose)
@@ -123,7 +124,7 @@ def main():
         if args.max_sectors > 0:
             logging.warning(f"WARNING: [DEBUG MODE] --max-sectors={args.max_sectors} is active. This alters baseline and features. Output files MUST NOT be used for primary model training!")
 
-        cmd1 = [sys.executable, extractor_script, '--mission', args.mission, '--limit', str(args.limit), '--workers', str(args.workers), '--min-free-gb', str(args.min_free_gb), '--flatten-days', str(args.flatten_days), '--max-signals', str(args.max_signals), '--output', out_csv, '--star-timeout', str(args.star_timeout), '--cache-dir', args.cache_dir, '--max-sectors', str(args.max_sectors)]
+        cmd1 = [sys.executable, extractor_script, '--mission', args.mission, '--limit', str(args.limit), '--workers', str(args.workers), '--min-free-gb', str(args.min_free_gb), '--flatten-days', str(args.flatten_days), '--max-signals', str(args.max_signals), '--output', out_csv, '--star-timeout', str(args.star_timeout), '--cache-dir', args.cache_dir, '--max-sectors', str(args.max_sectors), '--checkpoint-every', str(args.checkpoint_every)]
         if args.targets_file: cmd1.extend(['--targets-file', args.targets_file])
         if args.keep_raw: cmd1.append('--keep-raw')
         if args.purge_lk_cache: cmd1.append('--purge-lk-cache')
@@ -150,7 +151,7 @@ def main():
         out_csv = get_effective_output(args.output, default_base, args.quick, args.max_sectors, args.smoke_test)
         if args.max_sectors > 0:
             logging.warning(f"WARNING: [DEBUG MODE] --max-sectors={args.max_sectors} is active. This alters baseline and features. Output files MUST NOT be used for primary model training!")
-        cmd1 = [sys.executable, extractor_script, '--mission', args.mission, '--limit', str(args.limit), '--workers', str(args.workers), '--min-free-gb', str(args.min_free_gb), '--flatten-days', str(args.flatten_days), '--max-signals', str(args.max_signals), '--output', out_csv, '--star-timeout', str(args.star_timeout), '--cache-dir', args.cache_dir, '--max-sectors', str(args.max_sectors)]
+        cmd1 = [sys.executable, extractor_script, '--mission', args.mission, '--limit', str(args.limit), '--workers', str(args.workers), '--min-free-gb', str(args.min_free_gb), '--flatten-days', str(args.flatten_days), '--max-signals', str(args.max_signals), '--output', out_csv, '--star-timeout', str(args.star_timeout), '--cache-dir', args.cache_dir, '--max-sectors', str(args.max_sectors), '--checkpoint-every', str(args.checkpoint_every)]
         if args.targets_file: cmd1.extend(['--targets-file', args.targets_file])
         if args.keep_raw: cmd1.append('--keep-raw')
         if args.purge_lk_cache: cmd1.append('--purge-lk-cache')
@@ -226,7 +227,7 @@ def main():
     elif args.mode == 'demo':
         demo_script = os.path.join(base_dir, '3_demo_pipeline.py')
         eff_min_free = 1.0 if args.smoke_test and args.min_free_gb == 5.0 else args.min_free_gb
-        cmd = [sys.executable, demo_script, '--marked-stars', str(args.marked_stars), '--unmarked-stars', str(args.unmarked_stars), '--seed', str(args.seed), '--showcase-star', str(args.showcase_star), '--workers', str(args.workers), '--max-download-workers', str(args.max_download_workers), '--target-precision', str(args.target_precision), '--threshold-criterion', args.threshold_criterion, '--min-depth-ppm', str(args.min_depth_ppm), '--star-timeout', str(args.star_timeout), '--cache-dir', args.cache_dir, '--flatten-days', str(args.flatten_days), '--max-signals', str(args.max_signals), '--min-free-gb', str(eff_min_free)]
+        cmd = [sys.executable, demo_script, '--marked-stars', str(args.marked_stars), '--unmarked-stars', str(args.unmarked_stars), '--seed', str(args.seed), '--showcase-star', str(args.showcase_star), '--workers', str(args.workers), '--max-download-workers', str(args.max_download_workers), '--target-precision', str(args.target_precision), '--threshold-criterion', args.threshold_criterion, '--min-depth-ppm', str(args.min_depth_ppm), '--star-timeout', str(args.star_timeout), '--cache-dir', args.cache_dir, '--flatten-days', str(args.flatten_days), '--max-signals', str(args.max_signals), '--min-free-gb', str(eff_min_free), '--checkpoint-every', str(args.checkpoint_every)]
         if args.output_dir:
             cmd.extend(['--output-dir', args.output_dir])
         if args.report_only:
