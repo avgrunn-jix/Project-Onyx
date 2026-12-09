@@ -129,6 +129,26 @@ def threshold_record(y, p, s, groups, target, n_boot, rows):
             'star_level': cm.star_accepted_stats(y, v, groups)}
 
 
+def s0_binding_record(p, s, th):
+    if not th.get('reachable'):
+        return {'reachable': False, 'n_pass_p_thresholds': None, 'n_cut_by_s0': None}
+    p = np.asarray(p, dtype=float)
+    n_pass = int(np.sum((p >= th['t_plus']) | (p <= th['t_minus'])))
+    n_acc = int(np.sum(cm.verdicts(p, s, th['t_plus'], th['t_minus'], th['s0']) != cm.VERDICT_REVIEW))
+    return {'reachable': True, 'n_pass_p_thresholds': n_pass, 'n_cut_by_s0': n_pass - n_acc, 's0': th['s0']}
+
+
+def s0_binding_line(binding):
+    parts = []
+    for k in ['a', 'b', 'c']:
+        r = binding[k]
+        if r['reachable']:
+            parts.append(f"{cm.TARGETS[k]['title']}: по p-порогам проходит {r['n_pass_p_thresholds']}, отсекается условием s ≤ s₀ ({cm.s0_text(r['s0'])}) {r['n_cut_by_s0']}")
+        else:
+            parts.append(f"{cm.TARGETS[k]['title']}: пороги не выбраны")
+    return 'Влияние s₀ на калибровочной части (A0; только вывод, правило не менялось). ' + '; '.join(parts) + '.'
+
+
 def lgbm_shap(model, X):
     import shap
     Xi = model.imputer.transform(X)
@@ -207,6 +227,7 @@ def results_md(fr, calib_df, rel_calib, shap_tab):
     lines.append(ec.heading(3, 'Пороги основной системы A0'))
     for k in ['a', 'b', 'c']:
         lines.append(threshold_line(a0['thresholds'][k], cm.TARGETS[k]['title']))
+    lines.append('\n' + s0_binding_line(fr['s0_binding']))
     lines.append(f"\n**Оговорка.** Пороги выбраны перебором {len(cm.T_PLUS_GRID) * len(cm.T_MINUS_GRID) * len(cm.S0_GRID)} троек на {d['n_calib']} сигналах ({d['n_calib_stars']} звёздах) и проверены на тех же сигналах, поэтому охват и точность на калибровке оптимистичны (выбор по максимуму на малой выборке); несмещённая оценка — только тестовая часть. Интервал Уилсона считает сигналы независимыми, хотя часть звёзд даёт несколько сигналов; поэтому рядом приведена оценка по звёздам. Интервал Уилсона — с {cm.WILSON_Z_NOTE}.\n\n")
     lines.append(ec.heading(3, 'Конформный вариант A0'))
     rows = []
@@ -312,6 +333,7 @@ def main(argv=None):
             raise SystemExit('bagging used stars outside the fit part')
         print(key, len(var['features']), 'thresholds a:', {k: th['a'].get(k) for k in ['t_plus', 't_minus', 's0', 'coverage', 'precision']}, flush=True)
     pA, sA = calib['p_A0'].values, calib['s_A0'].values
+    s0_binding = {k: s0_binding_record(pA, sA, vrec['A0']['thresholds'][k]) for k in cm.TARGETS}
     conformal = {}
     for kind in cm.CONFORMAL_KINDS:
         for alpha in cm.CONFORMAL_ALPHAS:
@@ -363,6 +385,7 @@ def main(argv=None):
         'targets': cm.TARGETS, 'primary_target': cm.PRIMARY,
         'rankings': cm.RANKINGS,
         'variants': vrec,
+        's0_binding': s0_binding,
         'conformal': conformal,
         'baselines': brec,
         'shap_a0_top10': [{'feature': r['Признак'], 'mean_abs_shap': r['mean_abs_shap'], 'share': r['Доля от суммы по всем признакам']} for _, r in shap_tab.head(10).iterrows()],
