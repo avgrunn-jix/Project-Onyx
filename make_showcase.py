@@ -58,8 +58,7 @@ def build_curves(extractor, star_id, cache_dir, clip_upward=False):
     if len(sr) == 0:
         raise RuntimeError(f'No light curves found for KIC {star_id}')
     if 'target_name' in sr.table.colnames:
-        digits = str(star_id).lstrip('0')
-        mask = [digits in str(n).lstrip('0') for n in sr.table['target_name']]
+        mask = [extractor.target_name_matches(star_id, n) for n in sr.table['target_name']]
         if any(mask):
             sr = sr[mask]
     lc_col = sr.download_all(download_dir=cache_dir)

@@ -2,7 +2,7 @@ import os
 
 import pandas as pd
 
-PIPELINE_VERSION = '8'
+PIPELINE_VERSION = '9'
 
 EXCLUDE_COLS = [
     'signal_id',
