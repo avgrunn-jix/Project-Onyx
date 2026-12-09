@@ -49,15 +49,28 @@ VERDICT_NEG = 'FALSE'
 VERDICT_REVIEW = 'REVIEW'
 
 PERIOD_COL = 'bls_period_d'
+WILSON_Z = 1.96
+WILSON_Z_NOTE = 'z = 1,96: верхняя граница двустороннего 95% интервала Уилсона, то есть односторонний уровень 97,5%'
+ABLATION_GEOMETRY_COLS = list(GEOMETRY_COLS) + ['n_transits_observed']
+ABLATION_PERIOD_COLS = [PERIOD_COL, 'duty_cycle']
+ABLATION_STAR_DERIVED_COLS = ['implied_radius_rjup', 'duration_ratio']
+
+
+def unique_cols(cols):
+    out = []
+    for c in cols:
+        if c not in out:
+            out.append(c)
+    return out
 
 
 def variant_definitions(feature_cols):
     centroid = [c for c in CENTROID_COLS if c in feature_cols]
     secondary = [c for c in SECONDARY_COLS if c in feature_cols]
-    both = [c for _, _, cols in DIAGNOSTIC_GROUPS for c in cols if c in feature_cols]
-    geometry = [c for c in GEOMETRY_COLS if c in feature_cols]
-    period = [c for c in [PERIOD_COL] if c in feature_cols]
-    star = [c for c in STAR_FEATURE_COLS if c in feature_cols]
+    both = unique_cols(centroid + secondary)
+    geometry = [c for c in ABLATION_GEOMETRY_COLS if c in feature_cols]
+    period = [c for c in ABLATION_PERIOD_COLS if c in feature_cols]
+    star = [c for c in list(STAR_FEATURE_COLS) + ABLATION_STAR_DERIVED_COLS if c in feature_cols]
     removed = {
         'A0': [],
         'A1': geometry,
@@ -66,17 +79,17 @@ def variant_definitions(feature_cols):
         'A4': secondary,
         'A5': both,
         'A6': star,
-        'A7': both + geometry + period,
+        'A7': unique_cols(centroid + secondary + geometry + period),
     }
     titles = {
         'A0': 'A0 полная',
-        'A1': 'A1 без transit_count и gap_fraction (GEOMETRY_COLS)',
-        'A2': 'A2 без bls_period_d',
+        'A1': 'A1 без transit_count, gap_fraction и n_transits_observed',
+        'A2': 'A2 без bls_period_d и duty_cycle',
         'A3': 'A3 без центроидных (CENTROID_COLS)',
         'A4': 'A4 без вторичного затмения и чёт-нечёт (SECONDARY_COLS)',
         'A5': 'A5 ' + BOTH_DIAGNOSTIC_NAME[0].lower() + BOTH_DIAGNOSTIC_NAME[1:],
-        'A6': 'A6 без звёздных признаков (STAR_FEATURE_COLS)',
-        'A7': 'A7 минимальный независимый набор (A5 + A1 + A2)',
+        'A6': 'A6 без звёздных признаков (STAR_FEATURE_COLS) и производных implied_radius_rjup, duration_ratio',
+        'A7': 'A7 минимальный независимый набор (A3 + A4 + A1 + A2)',
     }
     out = {}
     for k, rem in removed.items():
@@ -240,11 +253,27 @@ def accepted_stats(y, v):
             'review_share': (n - n_acc) / n if n else float('nan')}
 
 
+def star_accepted_stats(y, v, groups):
+    y = np.asarray(y).astype(int)
+    v = np.asarray(v)
+    g = np.asarray(groups).astype(str)
+    acc = v != VERDICT_REVIEW
+    wrong = acc & ((v == VERDICT_POS).astype(int) != y)
+    stars_all = set(g)
+    stars_acc = set(g[acc])
+    stars_err = set(g[wrong])
+    n_acc = len(stars_acc)
+    n_err = len(stars_err)
+    lo, hi = wilson_interval(n_err, n_acc, z=WILSON_Z) if n_acc else (float('nan'), float('nan'))
+    return {'n_stars': len(stars_all), 'n_stars_accepted': n_acc, 'n_stars_with_error': n_err,
+            'star_error_rate': n_err / n_acc if n_acc else float('nan'), 'star_error_wilson_upper': hi, 'wilson_z': WILSON_Z}
+
+
 def passes(n_err, n_acc, target):
     if n_acc < MIN_ACCEPTED:
         return False
     if target['criterion'] == 'wilson':
-        return wilson_interval(n_err, n_acc)[1] <= target['max_error'] + 1e-12
+        return wilson_interval(n_err, n_acc, z=WILSON_Z)[1] <= target['max_error'] + 1e-12
     return n_err / n_acc <= target['max_error'] + 1e-12
 
 
@@ -332,6 +361,18 @@ def conformal_stats(y, p, cp):
             'n_empty': int(np.sum(~has0 & ~has1)), 'n_both': int(np.sum(has0 & has1)), 'single_errors': n_err, 'single_error_rate': n_err / n_single if n_single else float('nan')}
 
 
+def conformal_star_coverage(y, p, cp, groups):
+    y = np.asarray(y).astype(int)
+    g = np.asarray(groups).astype(str)
+    has0, has1 = conformal_sets(p, cp)
+    covered = np.where(y == 1, has1, has0).astype(float)
+    uniq = sorted(set(g))
+    if not uniq:
+        return {'n_stars': 0, 'star_mean': float('nan'), 'star_all': float('nan')}
+    per = [covered[g == s] for s in uniq]
+    return {'n_stars': len(uniq), 'star_mean': float(np.mean([c.mean() for c in per])), 'star_all': float(np.mean([float(c.min()) for c in per]))}
+
+
 def ranking_score(p, s, method):
     p = np.asarray(p, dtype=float)
     conf = np.maximum(p, 1.0 - p)
@@ -350,7 +391,8 @@ def cumulative_errors(y, p, score, tiebreak=None):
     score = np.asarray(score, dtype=float)
     tb = np.arange(len(y)) if tiebreak is None else np.asarray(tiebreak)
     order = np.lexsort((tb, -score))
-    return np.cumsum(((p[order] >= 0.5).astype(int) != y[order]).astype(float))
+    wrong = ((p[order] >= 0.5).astype(int) != y[order]).astype(float)
+    return np.cumsum(ec.tie_averaged(wrong, score[order]))
 
 
 def rc_metrics(y, p, score, tiebreak=None, coverages=ec.COVERAGES):

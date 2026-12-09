@@ -9,7 +9,17 @@ import time
 import warnings
 
 import onyx_console
-from onyx_features import PipelineVersionError, build_pipeline_version, check_pipeline_version
+from onyx_features import (
+    PipelineVersionError,
+    build_pipeline_version,
+    check_pipeline_version,
+    compute_extraction_counts,
+    save_koi_catalog_snapshot,
+    save_targets_manifest,
+    utc_now_iso,
+    write_checkpoint_progress,
+    write_extraction_manifest,
+)
 onyx_console.setup_warnings()
 
 os.environ['OMP_NUM_THREADS'] = '1'
@@ -28,6 +38,7 @@ import concurrent.futures
 import re
 from astropy.timeseries import BoxLeastSquares
 from scipy.ndimage import median_filter
+from scipy.special import gammaln, ndtri_exp
 
 warnings.filterwarnings('ignore')
 logging.getLogger('lightkurve').setLevel(logging.ERROR)
@@ -190,6 +201,53 @@ def drop_transit_points(lc, period, epoch, duration):
         return lc
     mask = lc.create_transit_mask(period=period, transit_time=epoch, duration=duration)
     return lc[~mask]
+
+def drop_transit_union(lc, period, search_epoch, search_duration, final_epoch, final_duration):
+    if lc is None or len(lc) == 0:
+        return lc
+    m_old = np.asarray(lc.create_transit_mask(period=period, transit_time=search_epoch, duration=search_duration), dtype=bool)
+    m_new = np.asarray(lc.create_transit_mask(period=period, transit_time=final_epoch, duration=final_duration), dtype=bool)
+    return lc[~(m_old | m_new)]
+
+def compute_depth_snr(lc, period, epoch, duration):
+    if not (np.isfinite(period) and period > 0 and np.isfinite(duration) and duration > 0 and duration < period and np.isfinite(epoch)):
+        return np.nan
+    t, f, dy = lc_arrays(lc)
+    if len(t) < 3:
+        return np.nan
+    try:
+        stats = BoxLeastSquares(t, f, dy).compute_stats(float(period), float(duration), float(epoch))
+    except (ValueError, ZeroDivisionError):
+        return np.nan
+    depth_val, depth_err = stats['depth']
+    depth_val = float(depth_val)
+    depth_err = float(depth_err)
+    if not (np.isfinite(depth_val) and np.isfinite(depth_err) and depth_err > 0):
+        return np.nan
+    return float(depth_val / depth_err)
+
+def compute_harmonic_power_ratio(periods, powers, period, tol=ALIAS_TOL):
+    p_arr = np.asarray(periods, dtype=float)
+    pw_arr = np.asarray(powers, dtype=float)
+    if len(p_arr) == 0 or len(p_arr) != len(pw_arr) or not (np.isfinite(period) and period > 0):
+        return np.nan
+    valid_p = p_arr[np.isfinite(p_arr)]
+    if len(valid_p) == 0:
+        return np.nan
+    p_min = float(np.min(valid_p))
+    p_max = float(np.max(valid_p))
+    power_p = _power_near(p_arr, pw_arr, period, tol)
+    if not (np.isfinite(power_p) and power_p > 0):
+        return np.nan
+    avail = []
+    for h_p in (period / 2.0, period * 2.0):
+        if p_min <= h_p <= p_max:
+            pw_h = _power_near(p_arr, pw_arr, h_p, tol)
+            if np.isfinite(pw_h):
+                avail.append(pw_h)
+    if not avail:
+        return np.nan
+    return float(np.mean(avail) / power_p)
 
 def box_depth_ppm(lc, period, epoch, duration):
     t = np.asarray(lc.time.value, dtype=float)
@@ -555,9 +613,13 @@ def secondary_search(t, f, period, epoch, duration, phase_min=SECONDARY_PHASE_MI
     f = np.asarray(f, dtype=float)
     if len(t) == 0 or not (period > 0 and duration > 0):
         return np.nan, np.nan
-    ok = np.isfinite(f)
+    ok = np.isfinite(t) & np.isfinite(f)
     t, f = t[ok], f[ok]
     half_w = duration / (2.0 * period)
+    lo = max(float(phase_min), 3.0 * half_w)
+    hi = min(float(phase_max), 1.0 - 3.0 * half_w)
+    if lo > hi:
+        return np.nan, np.nan
     phase = (t - epoch) / period
     phase = phase - np.floor(phase)
     primary = np.abs(_wrapped_phase(t, period, epoch)) < 2.0 * half_w
@@ -567,8 +629,8 @@ def secondary_search(t, f, period, epoch, duration, phase_min=SECONDARY_PHASE_MI
     base = float(np.median(f[out_m]))
     step = max(SECONDARY_PHASE_STEP_DUR * duration / period, 1e-4)
     best_z, best_phase = -np.inf, np.nan
-    for ph0 in np.arange(phase_min, phase_max + 1e-12, step):
-        win = np.abs(phase - ph0) < half_w
+    for ph0 in np.arange(lo, hi + 1e-12, step):
+        win = out_m & (np.abs(phase - ph0) < half_w)
         n = int(np.sum(win))
         if n < 3:
             continue
@@ -669,7 +731,7 @@ def diag_restore_fields(timings):
         'restore_candidates': ';'.join(str(int(n)) for n in timings.get('restore_candidates', [])),
     }
 
-def search_signals(lc_flat, tid, mission, row_dicts, baseline_d, cadence_d, star_feats, quick_mode, max_signals, deadline, use_resolve_aliases, pipeline_ver, inverted=False, eb_periods=None, lc_restore=None):
+def search_signals(lc_flat, tid, mission, row_dicts, baseline_d, cadence_d, star_feats, quick_mode, max_signals, deadline, use_resolve_aliases, pipeline_ver, inverted=False, eb_periods=None, lc_restore=None, centroid_segments=None):
     lc_search = lc_flat.copy()
     restored_points = []
     restore_candidates = []
@@ -760,9 +822,8 @@ def search_signals(lc_flat, tid, mission, row_dicts, baseline_d, cadence_d, star
         n_transits_observed = count_observed_transits(times_cand, bls_period_d, bls_epoch, bls_duration_d, cadence_d)
         if n_transits_observed < MIN_TRANSITS_OBSERVED:
             n_few_transits += 1
-            few_mask = lc_search.create_transit_mask(period=bls_period_d, transit_time=search_epoch, duration=search_duration_d * 1.5)
-            lc_search = lc_search[~few_mask]
-            lc_restore = drop_transit_points(lc_restore, bls_period_d, search_epoch, search_duration_d * 1.5)
+            lc_search = drop_transit_union(lc_search, bls_period_d, search_epoch, search_duration_d * 1.5, bls_epoch, bls_duration_d * 1.5)
+            lc_restore = drop_transit_union(lc_restore, bls_period_d, search_epoch, search_duration_d * 1.5, bls_epoch, bls_duration_d * 1.5)
             continue
         if use_resolve_aliases:
             found_periods.append(bls_period_d)
@@ -770,6 +831,9 @@ def search_signals(lc_flat, tid, mission, row_dicts, baseline_d, cadence_d, star
             depth_cand_ppm = box_depth_ppm(lc_cand, bls_period_d, bls_epoch, bls_duration_d)
             if np.isfinite(depth_cand_ppm):
                 bls_depth_ppm = depth_cand_ppm
+        cand_snr = compute_depth_snr(lc_cand, bls_period_d, bls_epoch, bls_duration_d)
+        if np.isfinite(cand_snr):
+            bls_depth_snr = cand_snr
         restored_points.append(n_restored)
         restore_candidates.append(n_in_pool)
         reestimated_flags.append(int(reestimated))
@@ -806,8 +870,18 @@ def search_signals(lc_flat, tid, mission, row_dicts, baseline_d, cadence_d, star
                 cat_p = r.get('catalog_period', np.nan)
                 if pd.isna(cat_p):
                     continue
-                kind = match_period_ratio(bls_period_d / float(cat_p))
+                cat_p_val = float(cat_p)
+                if not (np.isfinite(cat_p_val) and cat_p_val > 0):
+                    continue
+                kind = match_period_ratio(bls_period_d / cat_p_val)
                 if kind == 'MATCHED':
+                    cat_t0 = r.get('koi_time0bk', np.nan)
+                    if cat_t0 is not None and not pd.isna(cat_t0):
+                        cat_t0_val = float(cat_t0)
+                        if np.isfinite(cat_t0_val):
+                            tol_phase = max(0.5 * bls_duration_d / cat_p_val, 0.05)
+                            if abs(float(_wrapped_phase(bls_epoch, cat_p_val, cat_t0_val))) > tol_phase:
+                                continue
                     match_status = 'MATCHED'
                     match_label = r.get('label', 'UNMATCHED')
                     if mission == 'Kepler':
@@ -822,40 +896,52 @@ def search_signals(lc_flat, tid, mission, row_dicts, baseline_d, cadence_d, star
                     match_status = 'HARMONIC'
                     match_label = 'HARMONIC'
         folded_double = lc_cand.fold(period=bls_period_d * 2, epoch_time=bls_epoch, normalize_phase=False)
-        odd_mask = np.abs(folded_double.time.value) < (bls_duration_d / 2)
-        even_mask = np.abs(folded_double.time.value - bls_period_d) < (bls_duration_d / 2)
-        flux_odd = folded_double.flux.value[odd_mask]
-        flux_even = folded_double.flux.value[even_mask]
-        med_odd = np.nanmedian(flux_odd) if len(flux_odd) > 0 else 1.0
-        med_even = np.nanmedian(flux_even) if len(flux_even) > 0 else 1.0
+        folded_double_t = np.asarray(folded_double.time.value, dtype=float)
+        folded_double_f = np.asarray(folded_double.flux.value, dtype=float)
+        odd_mask = np.abs(folded_double_t) < (bls_duration_d / 2.0)
+        even_mask = (bls_period_d - np.abs(folded_double_t)) < (bls_duration_d / 2.0)
+        flux_odd = folded_double_f[odd_mask]
+        flux_even = folded_double_f[even_mask]
+        med_odd = float(np.nanmedian(flux_odd)) if np.any(np.isfinite(flux_odd)) else 1.0
+        med_even = float(np.nanmedian(flux_even)) if np.any(np.isfinite(flux_even)) else 1.0
         odd_even_depth_diff_ppm = abs(med_odd - med_even) * 1e6
-        combined_std = np.nanstd(folded_double.flux.value)
+        combined_std = float(np.nanstd(folded_double_f))
         odd_even_sigma = float(abs(med_odd - med_even) / combined_std) if combined_std > 0 else 0.0
-        sec_mask = (np.abs(folded.time.value - bls_period_d/2) < (bls_duration_d / 2))
-        flux_sec = folded.flux.value[sec_mask]
-        sec_depth = 1.0 - np.nanmedian(flux_sec) if len(flux_sec) > 0 else 0.0
+        in_trans_mask = np.abs(phase_times) < (bls_duration_d / 2.0)
+        sec_mask = (bls_period_d / 2.0 - np.abs(phase_times)) < (bls_duration_d / 2.0)
+        oot_mask = (~in_trans_mask) & (~sec_mask) & np.isfinite(fold_flux)
+        oot_base = float(np.nanmedian(fold_flux[oot_mask])) if np.any(oot_mask) else 1.0
+        flux_sec = fold_flux[sec_mask]
+        flux_sec_valid = flux_sec[np.isfinite(flux_sec)]
+        sec_depth = float(oot_base - np.nanmedian(flux_sec_valid)) if len(flux_sec_valid) > 0 else 0.0
         secondary_depth_ppm = float(sec_depth * 1e6)
         secondary_snr = float(sec_depth / combined_std) if combined_std > 0 else 0.0
-        idx_p = np.argmin(np.abs(spec['period'] - bls_period_d))
-        idx_half = np.argmin(np.abs(spec['period'] - (bls_period_d / 2)))
-        idx_double = np.argmin(np.abs(spec['period'] - (bls_period_d * 2)))
-        power_p = power_values[idx_p]
-        harmonic_power_ratio = float((np.nan_to_num(power_values[idx_half]) + np.nan_to_num(power_values[idx_double])) / power_p) if power_p > 0 else 0.0
-        in_trans_mask = np.abs(folded.time.value) < (bls_duration_d / 2)
-        flux_in_trans = folded.flux.value[in_trans_mask]
-        cent_mask = np.abs(folded.time.value) < (bls_duration_d / 4)
-        flux_cent = folded.flux.value[cent_mask]
-        depth_full = 1.0 - np.nanmean(flux_in_trans) if len(flux_in_trans) > 0 else 1e-9
-        depth_cent = 1.0 - np.nanmean(flux_cent) if len(flux_cent) > 0 else 1e-9
-        shape_v_u_ratio = float(depth_cent / depth_full)
-        in_transit_scatter_ppm = float(np.nanstd(flux_in_trans) * 1e6) if len(flux_in_trans) > 0 else 0.0
+        harmonic_power_ratio = compute_harmonic_power_ratio(spec['period'], power_values, bls_period_d)
+        flux_in_trans = fold_flux[in_trans_mask]
+        flux_in_valid = flux_in_trans[np.isfinite(flux_in_trans)]
+        cent_mask = np.abs(phase_times) < (bls_duration_d / 4.0)
+        flux_cent = fold_flux[cent_mask]
+        flux_cent_valid = flux_cent[np.isfinite(flux_cent)]
+        if len(flux_in_valid) > 0 and len(flux_cent_valid) > 0:
+            depth_full = float(oot_base - np.mean(flux_in_valid))
+            depth_cent = float(oot_base - np.mean(flux_cent_valid))
+            shape_v_u_ratio = float(depth_cent / depth_full) if abs(depth_full) > 1e-9 else np.nan
+        else:
+            shape_v_u_ratio = np.nan
+        in_transit_scatter_ppm = float(np.std(flux_in_valid) * 1e6) if len(flux_in_valid) > 0 else 0.0
         transit_depths = []
-        for i in range(transit_count):
-            mid = bls_epoch + i * bls_period_d
-            mask = np.abs(times_cand - mid) < (bls_duration_d / 2)
-            if np.any(mask):
-                transit_depths.append(1.0 - np.nanmean(flux_cand[mask]))
-        depth_scatter_ppm = float(np.nanstd(transit_depths) * 1e6) if len(transit_depths) > 0 else 0.0
+        valid_cand = np.isfinite(times_cand) & np.isfinite(flux_cand)
+        t_val = times_cand[valid_cand]
+        f_val = flux_cand[valid_cand]
+        if len(t_val) > 0 and bls_period_d > 0:
+            k_lo = int(np.ceil((float(np.min(t_val)) - bls_epoch) / bls_period_d))
+            k_hi = int(np.floor((float(np.max(t_val)) - bls_epoch) / bls_period_d))
+            for k in range(k_lo, k_hi + 1):
+                mid = bls_epoch + k * bls_period_d
+                mask = np.abs(t_val - mid) < (bls_duration_d / 2.0)
+                if int(np.sum(mask)) >= 2:
+                    transit_depths.append(float(oot_base - np.mean(f_val[mask])))
+        depth_scatter_ppm = float(np.std(transit_depths, ddof=1) * 1e6) if len(transit_depths) >= 2 else np.nan
 
         oe_z = odd_even_z(times_cand, flux_cand, bls_period_d, bls_epoch, bls_duration_d)
         sec_z, sec_phase = secondary_search(times_cand, flux_cand, bls_period_d, bls_epoch, bls_duration_d)
@@ -863,9 +949,13 @@ def search_signals(lc_flat, tid, mission, row_dicts, baseline_d, cadence_d, star
         dur_ratio = duration_ratio(bls_duration_d, bls_period_d, star_feats.get('star_radius', np.nan), star_feats.get('star_logg', np.nan))
         eb_match = eb_period_match(bls_period_d, eb_periods)
 
-        col_det = np.asarray(lc_cand['centroid_col_detrended'].value, dtype=float) if 'centroid_col_detrended' in lc_cand.columns else np.full(len(lc_cand), np.nan)
-        row_det = np.asarray(lc_cand['centroid_row_detrended'].value, dtype=float) if 'centroid_row_detrended' in lc_cand.columns else np.full(len(lc_cand), np.nan)
-        c_shift_col_sig, c_shift_row_sig, c_shift_tot_sig, c_shift_tot_arcsec = compute_centroid_shift(times_cand, col_det, row_det, bls_period_d, bls_epoch, bls_duration_d, mission)
+        if centroid_segments is not None:
+            c_segs = centroid_segments
+        else:
+            col_det = np.asarray(lc_cand['centroid_col_detrended'].value, dtype=float) if 'centroid_col_detrended' in lc_cand.columns else np.full(len(lc_cand), np.nan)
+            row_det = np.asarray(lc_cand['centroid_row_detrended'].value, dtype=float) if 'centroid_row_detrended' in lc_cand.columns else np.full(len(lc_cand), np.nan)
+            c_segs = [(times_cand, col_det, row_det, None)]
+        c_shift_col_sig, c_shift_row_sig, c_shift_tot_sig, c_shift_tot_arcsec = compute_centroid_shift(c_segs, bls_period_d, bls_epoch, bls_duration_d, mission)
 
         feat = {
             'signal_id': sig_id, 'target_id': tid, 'signal_index': rec_idx, 'pipeline_version': pipeline_ver,
@@ -895,9 +985,8 @@ def search_signals(lc_flat, tid, mission, row_dicts, baseline_d, cadence_d, star
         features_list.append(feat)
         timing_feats.append(time.time() - t_feat_start)
 
-        transit_mask = lc_search.create_transit_mask(period=bls_period_d, transit_time=search_epoch, duration=search_duration_d * 1.5)
-        lc_search = lc_search[~transit_mask]
-        lc_restore = drop_transit_points(lc_restore, bls_period_d, search_epoch, search_duration_d * 1.5)
+        lc_search = drop_transit_union(lc_search, bls_period_d, search_epoch, search_duration_d * 1.5, bls_epoch, bls_duration_d * 1.5)
+        lc_restore = drop_transit_union(lc_restore, bls_period_d, search_epoch, search_duration_d * 1.5, bls_epoch, bls_duration_d * 1.5)
 
     for f_item in features_list:
         f_item['n_signals_star'] = len(features_list)
@@ -930,6 +1019,7 @@ def init_worker(sem, clip_upward=None, resolve_aliases=None, clip_isolated=None,
         RESTORE_TRANSIT_POINTS = bool(restore_transits)
 
 MAX_FAILED_ATTEMPTS = 3
+DEFAULT_CHECKPOINT_EVERY = 250
 DISK_WAIT_MAX_S = 600.0
 DISK_WAIT_INTERVAL_S = 30.0
 EMERGENCY_TIMEOUT_FACTOR = 3.0
@@ -1075,13 +1165,13 @@ def fetch_labels(mission):
     if os.path.exists(csv_path) and os.path.getsize(csv_path) > 0:
         try:
             df = pd.read_csv(csv_path, dtype={'target_id': str})
-            if len(df) > 0:
+            if len(df) > 0 and (mission != 'Kepler' or ('koi_time0bk' in df.columns and 'koi_duration' in df.columns)):
                 return df
         except Exception:
             pass
     if mission == 'Kepler':
         try:
-            labels_table = NasaExoplanetArchive.query_criteria(table='cumulative', select='kepid,koi_disposition,koi_period,koi_depth,koi_fpflag_nt,koi_fpflag_ss,koi_fpflag_co,koi_fpflag_ec')
+            labels_table = NasaExoplanetArchive.query_criteria(table='cumulative', select='kepid,koi_disposition,koi_period,koi_depth,koi_time0bk,koi_duration,koi_fpflag_nt,koi_fpflag_ss,koi_fpflag_co,koi_fpflag_ec')
             df = labels_table.to_pandas()
             df.rename(columns={'kepid': 'target_id', 'koi_disposition': 'label', 'koi_period': 'catalog_period'}, inplace=True)
             df['target_id'] = df['target_id'].astype(str)
@@ -1157,61 +1247,170 @@ def inject_transit(time, flux, period, epoch, rp_rs, duration):
     return flux * model
 
 def detrend_centroids(lc_col, flatten_days):
+    segments = []
     for seg in lc_col:
         seg_times = np.asarray(seg.time.value, dtype=float)
         dt_seg = np.nanmedian(np.diff(seg_times)) if len(seg_times) > 1 else 0.0
         wl_seg = int(flatten_days / dt_seg) if dt_seg > 0 else 101
-        if wl_seg % 2 == 0: wl_seg -= 1
-        if wl_seg < 3: wl_seg = 3
-        if wl_seg > len(seg): wl_seg = len(seg) if len(seg) % 2 != 0 else len(seg) - 1
+        if wl_seg % 2 == 0:
+            wl_seg -= 1
+        if wl_seg < 3:
+            wl_seg = 3
+        if wl_seg > len(seg):
+            wl_seg = len(seg) if len(seg) % 2 != 0 else len(seg) - 1
 
-        has_col = 'centroid_col' in seg.columns and not np.all(np.isnan(seg.centroid_col.value))
-        if has_col and wl_seg >= 3:
+        col_det_q = np.full(len(seg), np.nan, dtype=float)
+        if 'centroid_col' in seg.columns:
+            raw_col = np.asarray(np.ma.filled(seg.centroid_col.value, np.nan), dtype=float)
+            if not np.all(np.isnan(raw_col)) and wl_seg >= 3:
+                try:
+                    c_dummy = lk.LightCurve(time=seg.time, flux=raw_col)
+                    _, c_trend = c_dummy.flatten(window_length=wl_seg, polyorder=2, break_tolerance=5, return_trend=True)
+                    col_det_q = raw_col - np.asarray(np.ma.filled(c_trend.flux.value, np.nan), dtype=float)
+                except Exception:
+                    col_det_q = np.full(len(seg), np.nan, dtype=float)
+        seg['centroid_col_detrended'] = u.Quantity(col_det_q, u.pixel)
+
+        row_det_q = np.full(len(seg), np.nan, dtype=float)
+        if 'centroid_row' in seg.columns:
+            raw_row = np.asarray(np.ma.filled(seg.centroid_row.value, np.nan), dtype=float)
+            if not np.all(np.isnan(raw_row)) and wl_seg >= 3:
+                try:
+                    r_dummy = lk.LightCurve(time=seg.time, flux=raw_row)
+                    _, r_trend = r_dummy.flatten(window_length=wl_seg, polyorder=2, break_tolerance=5, return_trend=True)
+                    row_det_q = raw_row - np.asarray(np.ma.filled(r_trend.flux.value, np.nan), dtype=float)
+                except Exception:
+                    row_det_q = np.full(len(seg), np.nan, dtype=float)
+        seg['centroid_row_detrended'] = u.Quantity(row_det_q, u.pixel)
+
+        q_val = getattr(seg, 'quarter', None)
+        if q_val is None and hasattr(seg, 'meta') and isinstance(seg.meta, dict):
+            q_val = seg.meta.get('QUARTER')
+        if q_val is not None:
             try:
-                c_dummy = lk.LightCurve(time=seg.time, flux=seg.centroid_col.value)
-                _, c_trend = c_dummy.flatten(window_length=wl_seg, polyorder=2, break_tolerance=5, return_trend=True)
-                seg['centroid_col_detrended'] = u.Quantity(seg.centroid_col.value - c_trend.flux.value, u.pixel)
-            except Exception:
-                seg['centroid_col_detrended'] = u.Quantity(np.full(len(seg), np.nan), u.pixel)
-        else:
-            seg['centroid_col_detrended'] = u.Quantity(np.full(len(seg), np.nan), u.pixel)
+                q_val = int(q_val)
+            except (TypeError, ValueError):
+                q_val = None
+        segments.append((seg_times, col_det_q, row_det_q, q_val))
+    return segments
 
-        has_row = 'centroid_row' in seg.columns and not np.all(np.isnan(seg.centroid_row.value))
-        if has_row and wl_seg >= 3:
+def _chi2_to_sigma(val, df):
+    if df <= 0 or not np.isfinite(val) or val <= 0.0:
+        return 0.0
+    logsf = float(st.chi2.logsf(val, df))
+    if not np.isfinite(logsf):
+        half_k = 0.5 * df
+        half_x = 0.5 * val
+        logsf = -half_x + (half_k - 1.0) * np.log(half_x) - float(gammaln(half_k))
+    log_half = logsf - np.log(2.0)
+    if log_half >= -np.log(2.0):
+        return 0.0
+    sig = float(-ndtri_exp(log_half))
+    if not np.isfinite(sig):
+        t_val = max(-2.0 * log_half, 1.0)
+        sig = float(np.sqrt(max(t_val - np.log(2.0 * np.pi * t_val), 0.0)))
+    return max(0.0, sig)
+
+def _quarter_axis_shift(t_in, in_vals, out_vals, period, epoch):
+    n_in = len(in_vals)
+    n_out = len(out_vals)
+    d_q = float(np.nanmean(in_vals) - np.nanmean(out_vals))
+    var_out = float(np.nanvar(out_vals, ddof=1))
+    var_in = float(np.nanvar(in_vals, ddof=1)) if n_in >= 2 else 0.0
+    if n_in < 2 or not np.isfinite(var_in) or var_in <= 0.0:
+        s_out = float(np.sqrt(var_out)) if (np.isfinite(var_out) and var_out > 0.0) else 0.0
+        se_two = float(s_out * np.sqrt(1.0 / n_in + 1.0 / n_out))
+    else:
+        v_out = var_out if (np.isfinite(var_out) and var_out > 0.0) else 0.0
+        se_two = float(np.sqrt(var_in / n_in + v_out / n_out))
+    k_in = np.round((t_in - epoch) / period).astype(np.int64)
+    transit_means = []
+    for k_val in np.unique(k_in):
+        m_k = k_in == k_val
+        if int(np.sum(m_k)) >= 2:
+            transit_means.append(float(np.nanmean(in_vals[m_k])))
+    if len(transit_means) >= 2:
+        se_tr = float(np.std(transit_means, ddof=1) / np.sqrt(len(transit_means)))
+        se_q = max(se_two, se_tr)
+    else:
+        se_q = se_two
+    return d_q, se_q
+
+def compute_centroid_shift(segments, period, epoch, duration, mission):
+    if not segments or not (np.isfinite(period) and period > 0 and np.isfinite(duration) and duration > 0 and np.isfinite(epoch)):
+        return 0.0, 0.0, 0.0, 0.0
+    groups = {}
+    for seg_idx, seg in enumerate(segments):
+        times_q = np.asarray(seg[0], dtype=float)
+        col_det_q = np.asarray(seg[1], dtype=float)
+        row_det_q = np.asarray(seg[2], dtype=float)
+        quarter_q = seg[3] if len(seg) >= 4 else None
+        if len(times_q) == 0 or len(col_det_q) != len(times_q) or len(row_det_q) != len(times_q):
+            continue
+        phase_q = ((times_q - epoch + period / 2.0) % period) - period / 2.0
+        valid_q = np.isfinite(times_q) & np.isfinite(col_det_q) & np.isfinite(row_det_q)
+        in_mask = (np.abs(phase_q) <= (duration / 2.0)) & valid_q
+        out_mask = (np.abs(phase_q) > (duration / 2.0)) & (np.abs(phase_q) <= (3.0 * duration)) & valid_q
+        n_in = int(np.sum(in_mask))
+        n_out = int(np.sum(out_mask))
+        if n_in < 3 or n_out < 10:
+            continue
+        t_in = times_q[in_mask]
+        d_col_q, se_col_q = _quarter_axis_shift(t_in, col_det_q[in_mask], col_det_q[out_mask], period, epoch)
+        d_row_q, se_row_q = _quarter_axis_shift(t_in, row_det_q[in_mask], row_det_q[out_mask], period, epoch)
+        if not (np.isfinite(d_col_q) and np.isfinite(d_row_q) and np.isfinite(se_col_q) and se_col_q > 0.0 and np.isfinite(se_row_q) and se_row_q > 0.0):
+            continue
+        g_key = ('seg', seg_idx)
+        if mission == 'Kepler' and quarter_q is not None:
             try:
-                r_dummy = lk.LightCurve(time=seg.time, flux=seg.centroid_row.value)
-                _, r_trend = r_dummy.flatten(window_length=wl_seg, polyorder=2, break_tolerance=5, return_trend=True)
-                seg['centroid_row_detrended'] = u.Quantity(seg.centroid_row.value - r_trend.flux.value, u.pixel)
-            except Exception:
-                seg['centroid_row_detrended'] = u.Quantity(np.full(len(seg), np.nan), u.pixel)
-        else:
-            seg['centroid_row_detrended'] = u.Quantity(np.full(len(seg), np.nan), u.pixel)
+                g_key = ('season', int(quarter_q) % 4)
+            except (TypeError, ValueError):
+                g_key = ('seg', seg_idx)
+        groups.setdefault(g_key, []).append((d_col_q, se_col_q, d_row_q, se_row_q))
 
-def compute_centroid_shift(times, col_det, row_det, period, epoch, duration, mission):
-    phase_c = ((times - epoch + period / 2.0) % period) - period / 2.0
-    in_c_mask = np.abs(phase_c) <= (duration / 2.0)
-    out_c_mask = (np.abs(phase_c) > (duration / 2.0)) & (np.abs(phase_c) <= (3.0 * duration))
-    valid_c = ~np.isnan(col_det) & ~np.isnan(row_det)
-    in_c_pts = np.where(in_c_mask & valid_c)[0]
-    out_c_pts = np.where(out_c_mask & valid_c)[0]
-    if len(in_c_pts) >= 3 and len(out_c_pts) >= 3:
-        in_col_vals = col_det[in_c_pts]
-        out_col_vals = col_det[out_c_pts]
-        in_row_vals = row_det[in_c_pts]
-        out_row_vals = row_det[out_c_pts]
-        d_col = float(np.nanmean(in_col_vals) - np.nanmean(out_col_vals))
-        d_row = float(np.nanmean(in_row_vals) - np.nanmean(out_row_vals))
-        s_col = float(np.nanstd(out_col_vals, ddof=1))
-        s_row = float(np.nanstd(out_row_vals, ddof=1))
-        se_col = s_col / np.sqrt(len(in_c_pts)) if s_col > 0 else 0.0
-        se_row = s_row / np.sqrt(len(in_c_pts)) if s_row > 0 else 0.0
-        c_shift_col_sig = float(abs(d_col) / se_col) if se_col > 0 else 0.0
-        c_shift_row_sig = float(abs(d_row) / se_row) if se_row > 0 else 0.0
-        c_shift_tot_sig = float(np.sqrt(c_shift_col_sig**2 + c_shift_row_sig**2))
-        px_scale = 3.98 if mission == 'Kepler' else 21.0
-        c_shift_tot_arcsec = float(np.sqrt(d_col**2 + d_row**2) * px_scale)
-        return c_shift_col_sig, c_shift_row_sig, c_shift_tot_sig, c_shift_tot_arcsec
-    return np.nan, np.nan, np.nan, np.nan
+    if not groups:
+        return 0.0, 0.0, 0.0, 0.0
+
+    px_scale = 3.98 if mission == 'Kepler' else 21.0
+    z_col_list = []
+    z_row_list = []
+    r_list = []
+    w_r_list = []
+    for items in groups.values():
+        d_col_arr = np.array([x[0] for x in items], dtype=float)
+        se_col_arr = np.array([x[1] for x in items], dtype=float)
+        d_row_arr = np.array([x[2] for x in items], dtype=float)
+        se_row_arr = np.array([x[3] for x in items], dtype=float)
+        w_col = 1.0 / (se_col_arr ** 2)
+        w_row = 1.0 / (se_row_arr ** 2)
+        w_col_sum = float(np.sum(w_col))
+        w_row_sum = float(np.sum(w_row))
+        d_col_s = float(np.sum(w_col * d_col_arr) / w_col_sum)
+        se_col_s = float(1.0 / np.sqrt(w_col_sum))
+        d_row_s = float(np.sum(w_row * d_row_arr) / w_row_sum)
+        se_row_s = float(1.0 / np.sqrt(w_row_sum))
+        z_col_s = d_col_s / se_col_s
+        z_row_s = d_row_s / se_row_s
+        z_col_list.append(z_col_s)
+        z_row_list.append(z_row_s)
+        r_s = float(np.sqrt(d_col_s ** 2 + d_row_s ** 2) * px_scale)
+        w_r_s = 1.0 / (se_col_s ** 2 + se_row_s ** 2)
+        r_list.append(r_s)
+        w_r_list.append(w_r_s)
+
+    k_groups = len(z_col_list)
+    if k_groups == 0:
+        return 0.0, 0.0, 0.0, 0.0
+    chi2_col = float(np.sum(np.square(z_col_list)))
+    chi2_row = float(np.sum(np.square(z_row_list)))
+    chi2_tot = chi2_col + chi2_row
+    c_shift_col_sig = _chi2_to_sigma(chi2_col, k_groups)
+    c_shift_row_sig = _chi2_to_sigma(chi2_row, k_groups)
+    c_shift_tot_sig = _chi2_to_sigma(chi2_tot, 2 * k_groups)
+    w_r_arr = np.asarray(w_r_list, dtype=float)
+    r_arr = np.asarray(r_list, dtype=float)
+    c_shift_tot_arcsec = float(np.sum(w_r_arr * r_arr) / np.sum(w_r_arr))
+    return c_shift_col_sig, c_shift_row_sig, c_shift_tot_sig, c_shift_tot_arcsec
 
 def run_injection(tid, mission, injections_per_star, min_free_gb, flatten_days, quick_mode=False, cache_dir=None, star_timeout=1800.0, max_sectors=0, clip_upward=None, resolve_aliases=None, clip_isolated=None, restore_transits=None):
     use_clip_upward = CLIP_UPWARD_ONLY if clip_upward is None else bool(clip_upward)
@@ -1239,8 +1438,7 @@ def run_injection(tid, mission, injections_per_star, min_free_gb, flatten_days, 
         else: return None, tid, 'Download failed'
         if len(search_result) == 0: return None, tid, 'No lightcurves found'
         if mission == 'Kepler' and 'target_name' in search_result.table.colnames:
-            tid_digits = str(tid).lstrip('0')
-            target_mask = [tid_digits in str(t_name).lstrip('0') for t_name in search_result.table['target_name']]
+            target_mask = [target_name_matches(tid, t_name) for t_name in search_result.table['target_name']]
             if any(target_mask):
                 search_result = search_result[target_mask]
         if max_sectors > 0 and len(search_result) > max_sectors:
@@ -1260,14 +1458,12 @@ def run_injection(tid, mission, injections_per_star, min_free_gb, flatten_days, 
                     return None, tid, f'DownloadError: {dl_err}'
                 time.sleep(2 ** (dl_attempt + 1))
         if lc_col is None or len(lc_col) == 0: return None, tid, 'No lightcurves found'
-        detrend_centroids(lc_col, flatten_days)
+        centroid_segments = detrend_centroids(lc_col, flatten_days)
         lc = lc_col.stitch(corrector_func=lambda x: x.normalize())
         lc = clip_outliers(lc.remove_nans(), upward_only=use_clip_upward, isolated=use_clip_isolated)
         if len(lc) < 500: return None, tid, 'Not enough points'
         times = np.asarray(lc.time.value, dtype=float)
         flux_val = np.asarray(lc.flux.value, dtype=float)
-        col_det = np.asarray(lc['centroid_col_detrended'].value, dtype=float) if 'centroid_col_detrended' in lc.columns else np.full(len(lc), np.nan)
-        row_det = np.asarray(lc['centroid_row_detrended'].value, dtype=float) if 'centroid_row_detrended' in lc.columns else np.full(len(lc), np.nan)
         baseline = float(np.nanmax(times) - np.nanmin(times))
         star_radius = float(lc.meta.get('RADIUS', 1.0)) if lc.meta.get('RADIUS') is not None and not np.isnan(lc.meta.get('RADIUS')) else 1.0
         results = []
@@ -1309,7 +1505,7 @@ def run_injection(tid, mission, injections_per_star, min_free_gb, flatten_days, 
                 recovered = 1
             elif (abs(ratio - 0.5) < 0.01 or abs(ratio - 2.0) < 0.01 or abs(ratio - 3.0) < 0.01) and epoch_match(rec_epoch, epoch, inj_period, duration):
                 alias_type = 'alias'
-            c_col_sig, c_row_sig, c_tot_sig, c_tot_arcsec = compute_centroid_shift(times, col_det, row_det, inj_period, epoch, duration, mission)
+            c_col_sig, c_row_sig, c_tot_sig, c_tot_arcsec = compute_centroid_shift(centroid_segments, inj_period, epoch, duration, mission)
             res = {
                 'target_id': tid, 'period_d': inj_period, 'radius_earth': inj_rad_earth,
                 'depth_ppm': (rp_rs**2)*1e6, 'duration_d': duration, 'impact_b': b,
@@ -1426,7 +1622,7 @@ def process_single_star(tid, mission, row_dicts, keep_raw, min_free_gb, flatten_
         n_quarters = len(unique_quarters) if len(unique_quarters) > 0 else n_files
 
         t_stitch_start = time.time()
-        detrend_centroids(lc_col, flatten_days)
+        centroid_segments = detrend_centroids(lc_col, flatten_days)
         lc = lc_col.stitch(corrector_func=lambda x: x.normalize())
         n_raw_points = len(lc)
         n_finite_points = int(np.sum(np.isfinite(np.asarray(lc.flux.value, dtype=float))))
@@ -1476,12 +1672,12 @@ def process_single_star(tid, mission, row_dicts, keep_raw, min_free_gb, flatten_
             'autocorr_max': autocorr_max, 'ls_peak_power': ls_peak_power, 'gap_fraction': gap_fraction,
             'baseline_d': baseline_d, 'star_teff': star_teff, 'star_radius': star_radius, 'star_logg': star_logg,
         }
-        main_res = search_signals(lc_flat, tid, mission, row_dicts, baseline_d, med_diff, star_feats, quick_mode, max_signals, deadline, use_resolve_aliases, pipeline_ver, eb_periods=eb_periods, lc_restore=lc_restore)
+        main_res = search_signals(lc_flat, tid, mission, row_dicts, baseline_d, med_diff, star_feats, quick_mode, max_signals, deadline, use_resolve_aliases, pipeline_ver, eb_periods=eb_periods, lc_restore=lc_restore, centroid_segments=centroid_segments)
         inv_res = None
         if inverted_control:
             t_inv_start = time.time()
             inv_source = main_res['lc_residual'] if INVERTED_MASK_MAIN_SIGNALS else lc_flat
-            inv_res = search_signals(invert_light_curve(inv_source), tid, mission, [], baseline_d, med_diff, star_feats, quick_mode, max_signals, deadline, use_resolve_aliases, pipeline_ver, inverted=True, eb_periods=eb_periods, lc_restore=None)
+            inv_res = search_signals(invert_light_curve(inv_source), tid, mission, [], baseline_d, med_diff, star_feats, quick_mode, max_signals, deadline, use_resolve_aliases, pipeline_ver, inverted=True, eb_periods=eb_periods, lc_restore=None, centroid_segments=centroid_segments)
             inv_res['time'] = time.time() - t_inv_start
         features_list = main_res['features']
         curves_dict = main_res['curves']
@@ -1585,8 +1781,11 @@ def main():
     parser.add_argument('--clip-isolated', action='store_true', help='[EXPERIMENTAL] Robust clipping (median and MAD) that removes upward outliers and isolated downward outliers but keeps dips of two or more consecutive points. Default is symmetric 5-sigma clipping. Can produce false periods from multi-point downward artifacts.')
     parser.add_argument('--no-restore-transit-points', action='store_true', help='Do not return downward points removed by clipping into the transit windows of each found signal and do not re-estimate duration, epoch and depth on the restored curve. Without restoration the transit count, depth and signal features are measured on the clipped light curve.')
     parser.add_argument('--no-resolve-aliases', action='store_true')
+    parser.add_argument('--checkpoint-every', type=int, default=DEFAULT_CHECKPOINT_EVERY)
     parser.add_argument('--verbose', action='store_true', help='Print detailed per-star output to the console instead of the progress bar.')
     args = parser.parse_args()
+    utc_started_at = utc_now_iso()
+    cli_args = list(sys.argv[1:])
     if args.clip_upward_only and args.clip_isolated:
         parser.error('--clip-upward-only and --clip-isolated cannot be used together')
     onyx_console.set_verbose_env(args.verbose)
@@ -1696,6 +1895,9 @@ def main():
         npz_del = os.path.join(os.path.dirname(args.output) or base_outputs, 'folded_curves.npz')
         if os.path.exists(npz_del):
             os.remove(npz_del)
+        ckpt_del = os.path.join(os.path.dirname(args.output) or '.', 'checkpoints', 'checkpoint_progress.json')
+        if os.path.exists(ckpt_del):
+            os.remove(ckpt_del)
 
     def purge_cache():
         cache_dir = os.path.expanduser('~/.lightkurve/cache')
@@ -1708,7 +1910,8 @@ def main():
     with open(os.path.join('logs', 'disk_usage.log'), 'a', encoding='utf-8') as f:
         f.write(f'Start: {free_start / 1024**3:.2f} GB free\n')
 
-    labels_df = fetch_labels(args.mission)
+    labels_df_raw = fetch_labels(args.mission)
+    labels_df = labels_df_raw
 
     if args.inject:
         all_tids = labels_df['target_id'].unique().tolist()
@@ -1888,6 +2091,30 @@ def main():
         np.random.shuffle(target_ids)
         target_ids = target_ids[:args.limit]
 
+    run_out_dir = os.path.dirname(args.output) or '.'
+    koi_snapshot_csv = os.path.join(run_out_dir, 'koi_catalog_snapshot.csv')
+    targets_manifest_csv = os.path.join(run_out_dir, 'targets_manifest.csv')
+    if not resume or not os.path.exists(koi_snapshot_csv) or os.path.getsize(koi_snapshot_csv) == 0:
+        save_koi_catalog_snapshot(labels_df_raw, run_out_dir)
+    known_koi_ids = set(labels_df['target_id'].dropna().astype(str).unique())
+    if not os.path.exists(targets_manifest_csv) or os.path.getsize(targets_manifest_csv) == 0 or not resume:
+        manifest_rows = [
+            {
+                'target_id': str(tid),
+                'star_type': 'MARKED' if str(tid) in known_koi_ids else 'UNMARKED',
+                'split': '',
+            }
+            for tid in target_ids
+        ]
+        save_targets_manifest(manifest_rows, run_out_dir)
+        n_planned_manifest = len(target_ids)
+    else:
+        try:
+            df_tm = pd.read_csv(targets_manifest_csv, usecols=['target_id'], dtype=str)
+            n_planned_manifest = max(len(df_tm), len(target_ids))
+        except Exception:
+            n_planned_manifest = len(target_ids)
+
     processed_ids = set()
     if resume:
         if os.path.exists(diag_csv) and os.path.getsize(diag_csv) > 0:
@@ -2034,11 +2261,11 @@ def main():
                                     print(detail_msg, flush=True)
                     if feats:
                         append_to_csv_flush(args.output, pd.DataFrame(feats))
-                    if timings and timings.get('inverted_features'):
-                        append_to_csv_flush(inverted_csv, pd.DataFrame(timings['inverted_features']))
                         for item in feats:
                             m_st = item.get('match_status', 'UNMATCHED')
                             match_stats[m_st] = match_stats.get(m_st, 0) + 1
+                    if timings and timings.get('inverted_features'):
+                        append_to_csv_flush(inverted_csv, pd.DataFrame(timings['inverted_features']))
                     if curves:
                         if os.path.exists(npz_path):
                             with np.load(npz_path) as data:
@@ -2057,6 +2284,16 @@ def main():
                     print(progress_msg, flush=True)
                 logger.info(progress_msg)
                 console.advance(ok=not err, duration=elapsed)
+                if args.checkpoint_every > 0 and completed_stars % args.checkpoint_every == 0:
+                    write_checkpoint_progress(
+                        run_out_dir,
+                        completed_stars,
+                        len(processed_ids) + success_count,
+                        skip_count,
+                        args.output,
+                        diag_csv=diag_csv,
+                        failed_csv=failed_csv,
+                    )
 
                 try:
                     next_t = next(task_iter)
@@ -2087,6 +2324,16 @@ def main():
                     print(progress_msg, flush=True)
                 logger.info(progress_msg)
                 console.advance(ok=False, duration=emerg_elapsed)
+                if args.checkpoint_every > 0 and completed_stars % args.checkpoint_every == 0:
+                    write_checkpoint_progress(
+                        run_out_dir,
+                        completed_stars,
+                        len(processed_ids) + success_count,
+                        skip_count,
+                        args.output,
+                        diag_csv=diag_csv,
+                        failed_csv=failed_csv,
+                    )
                 try:
                     next_t = next(task_iter)
                     next_f = executor.submit(process_star_task, star_starts, *next_t)
@@ -2112,11 +2359,11 @@ def main():
                         recovered_stars.add(r_tid_str)
                         if feats:
                             append_to_csv_flush(args.output, pd.DataFrame(feats))
-                        if timings and timings.get('inverted_features'):
-                            append_to_csv_flush(inverted_csv, pd.DataFrame(timings['inverted_features']))
                             for item in feats:
                                 m_st = item.get('match_status', 'UNMATCHED')
                                 match_stats[m_st] = match_stats.get(m_st, 0) + 1
+                        if timings and timings.get('inverted_features'):
+                            append_to_csv_flush(inverted_csv, pd.DataFrame(timings['inverted_features']))
                         if curves:
                             if os.path.exists(npz_path):
                                 with np.load(npz_path) as data:
@@ -2191,6 +2438,27 @@ def main():
         summary_avg = f"Stage averages per star: download {avg_dl:.1f}s | stitch & detrend {avg_stitch:.1f}s | BLS {avg_bls:.1f}s | features {avg_feats:.1f}s | total {avg_tot:.1f}s"
     else:
         summary_avg = ''
+
+    utc_finished_at = utc_now_iso()
+    candidate_artifacts = [
+        koi_snapshot_csv,
+        targets_manifest_csv,
+        args.output,
+        diag_csv,
+        os.path.join(run_out_dir, 'diagnostics_stars.csv'),
+        failed_csv,
+        inverted_csv,
+    ]
+    manifest_counts = compute_extraction_counts(n_planned_manifest, args.output, diag_csv, failed_csv)
+    write_extraction_manifest(
+        run_out_dir,
+        pipeline_ver,
+        utc_started_at,
+        utc_finished_at,
+        cli_args,
+        manifest_counts,
+        candidate_artifacts,
+    )
 
     summary = ['', '=' * 40, f"Done in {onyx_console.fmt_time(console.elapsed())}", f"Processed: {success_count} | Already done (skipped): {len(processed_ids)} | Failed: {skip_count}"]
     if skip_count > 0:

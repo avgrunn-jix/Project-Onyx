@@ -163,7 +163,7 @@ def test_real_split_test_stars_not_in_fit_or_calib():
 def test_variant_definitions_on_38_features():
     v = cm.variant_definitions(FEATURES_38)
     counts = {k: d['n_features'] if 'n_features' in d else len(d['features']) for k, d in v.items()}
-    assert counts == {'A0': 38, 'A1': 36, 'A2': 37, 'A3': 34, 'A4': 33, 'A5': 29, 'A6': 27, 'A7': 26}
+    assert counts == {'A0': 38, 'A1': 35, 'A2': 36, 'A3': 34, 'A4': 33, 'A5': 29, 'A6': 25, 'A7': 24}
     assert set(v['A7']['removed']) == set(v['A5']['removed']) | set(v['A1']['removed']) | set(v['A2']['removed'])
     assert cm.lr_baseline_features() == ['bls_depth_snr', 'bls_depth_ppm', 'bls_period_d', 'centroid_shift_total_sigma']
 
@@ -338,3 +338,43 @@ def test_flow_freeze_is_reproducible(e34_flow, tmp_path):
     b = json.loads((out2 / cm.FROZEN_FILE).read_text(encoding='utf-8'))
     assert a == b
     assert ec.sha256_file(e34_flow['out'] / cm.CALIB_PRED_FILE) == ec.sha256_file(out2 / cm.CALIB_PRED_FILE)
+
+def test_s0_binding_counts_signals_cut_by_s0():
+    import e34_freeze
+    p = np.array([0.95, 0.90, 0.85, 0.50, 0.10, 0.05, 0.02, 0.60])
+    s = np.array([0.05, 0.30, 0.05, 0.05, 0.30, 0.05, 0.05, 0.05])
+    th = {'reachable': True, 't_plus': 0.80, 't_minus': 0.10, 's0': 0.10}
+    rec = e34_freeze.s0_binding_record(p, s, th)
+    assert rec['n_pass_p_thresholds'] == 6
+    assert rec['n_cut_by_s0'] == 2
+    assert rec['reachable'] is True
+
+
+def test_s0_binding_infinite_s0_cuts_nothing():
+    import e34_freeze
+    p = np.array([0.95, 0.90, 0.10, 0.50])
+    s = np.array([0.90, 0.80, 0.70, 0.60])
+    rec = e34_freeze.s0_binding_record(p, s, {'reachable': True, 't_plus': 0.80, 't_minus': 0.10, 's0': float('inf')})
+    assert rec['n_pass_p_thresholds'] == 3
+    assert rec['n_cut_by_s0'] == 0
+
+
+def test_s0_binding_unreachable_target_and_decision_line():
+    import e34_freeze
+    rec = e34_freeze.s0_binding_record(np.array([0.9]), np.array([0.1]), {'reachable': False, 'n_triples_passing': 0})
+    assert rec == {'reachable': False, 'n_pass_p_thresholds': None, 'n_cut_by_s0': None}
+    ok = {'reachable': True, 'n_pass_p_thresholds': 10, 'n_cut_by_s0': 3, 's0': 0.2}
+    line = e34_freeze.s0_binding_line({'a': ok, 'b': rec, 'c': dict(ok, n_cut_by_s0=0, s0=float('inf'))})
+    assert 'проходит 10, отсекается условием s ≤ s₀' in line and 'пороги не выбраны' in line
+
+
+def test_flow_frozen_has_s0_binding(e34_flow):
+    sb = e34_flow['frozen']['s0_binding']
+    assert set(sb) == set(cm.TARGETS)
+    for k, r in sb.items():
+        if r['reachable']:
+            assert 0 <= r['n_cut_by_s0'] <= r['n_pass_p_thresholds']
+            if r['s0'] is None or r['s0'] == 'inf' or r['s0'] == float('inf'):
+                assert r['n_cut_by_s0'] == 0
+    assert 'Влияние s₀' in (e34_flow['out'] / cm.DECISION_FILE).read_text(encoding='utf-8')
+

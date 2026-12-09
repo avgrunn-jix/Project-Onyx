@@ -387,7 +387,7 @@ def test_search_accepts_deep_clipped_transit_only_with_restore(extractor, monkey
     assert search_depth_ppm < 1500.0
     assert sig['bls_depth_ppm'] > 4500.0
     assert sig['bls_depth_ppm'] > 3.0 * search_depth_ppm
-    assert sig['bls_depth_snr'] == pytest.approx(refined[0]['depth_snr'])
+    assert sig['bls_depth_snr'] > 3.0 * refined[0]['depth_snr']
     assert 1.0 - float(np.min(curves[sig['signal_id']][0])) > 0.004
     assert timings['restore_pool_points'] > 100
     assert timings['restored_points'][0] > 100
@@ -483,5 +483,5 @@ def test_restore_pool_is_masked_together_with_search_curve(extractor, monkeypatc
 
 
 def test_pipeline_version_is_bumped_for_restored_features():
-    assert onyx_features.PIPELINE_VERSION == '8'
-    assert onyx_features.build_pipeline_version(False, 3.0, 4).startswith('8|')
+    assert onyx_features.PIPELINE_VERSION == '9'
+    assert onyx_features.build_pipeline_version(False, 3.0, 4).startswith('9|')

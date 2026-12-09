@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from onyx_features import compute_feature_columns
+from onyx_features import compute_feature_columns, sha256_file_norm
 
 RUN_DIR = ROOT / 'outputs' / 'demo_aws_2000_cloud'
 FEATURES_SUBDIR = 'demo_aws_2000'
@@ -46,6 +46,17 @@ def sha256_file(path):
         for chunk in iter(lambda: fh.read(1 << 20), b''):
             h.update(chunk)
     return h.hexdigest()
+
+
+def hash_matches(path, recorded):
+    if not recorded:
+        return False
+    return str(recorded) in (sha256_file_norm(path), sha256_file(path))
+
+
+def wrapped_phase(t, period, epoch, center=0.0):
+    ph = (np.asarray(t, dtype=float) - epoch) / period - center
+    return ph - np.round(ph)
 
 
 def count_lines(path):
@@ -87,12 +98,27 @@ def confidence_order(p, tiebreak=None):
     return np.lexsort((tb, -conf))
 
 
+def tie_averaged(wrong_sorted, score_sorted):
+    w = np.asarray(wrong_sorted, dtype=float).copy()
+    sc = np.asarray(score_sorted, dtype=float)
+    n = len(w)
+    if n == 0:
+        return w
+    starts = np.concatenate([[0], np.where(sc[1:] != sc[:-1])[0] + 1])
+    ends = np.concatenate([starts[1:], [n]])
+    for a, b in zip(starts, ends):
+        if b - a > 1:
+            w[a:b] = w[a:b].mean()
+    return w
+
+
 def cumulative_errors(y, p, tiebreak=None):
     y = np.asarray(y).astype(int)
     p = np.asarray(p, dtype=float)
     order = confidence_order(p, tiebreak)
     wrong = ((p[order] >= 0.5).astype(int) != y[order]).astype(float)
-    return np.cumsum(wrong)
+    conf = np.maximum(p, 1.0 - p)[order]
+    return np.cumsum(tie_averaged(wrong, conf))
 
 
 def risk_coverage_curve(y, p, tiebreak=None):

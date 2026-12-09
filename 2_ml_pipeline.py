@@ -10,12 +10,13 @@ onyx_console.setup_warnings()
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
+from sklearn.base import clone
 from sklearn.pipeline import Pipeline
 from sklearn.impute import SimpleImputer
 from sklearn.preprocessing import FunctionTransformer, RobustScaler
 from sklearn.ensemble import RandomForestClassifier, IsolationForest
 from sklearn.neighbors import LocalOutlierFactor
-from sklearn.model_selection import StratifiedGroupKFold, RandomizedSearchCV
+from sklearn.model_selection import GroupKFold, StratifiedGroupKFold, RandomizedSearchCV
 from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, roc_auc_score
 from sklearn.calibration import CalibratedClassifierCV
 from xgboost import XGBClassifier
@@ -26,7 +27,46 @@ from onyx_features import compute_feature_columns
 warnings.filterwarnings('ignore')
 
 ML_LOG_PATH = os.path.join('logs', 'ml_pipeline.log')
+SHOWCASE_TARGET_ID = '4852528'
+POS_LABELS = {'CONFIRMED', 'CP', 'KP'}
+NEG_LABELS = {'FALSE POSITIVE', 'FP', 'FA'}
+DEFAULT_SEED = 42
 _console = None
+
+def normalize_target_id(val):
+    return str(val).upper().replace('KIC', '').strip().lstrip('0')
+
+def normalize_label(val):
+    return str(val).strip().upper().replace('_', ' ')
+
+def filter_labeled_matched(df, exclude_showcase=True):
+    norm_lbl = df['label'].map(normalize_label)
+    mask = (df['match_status'] == 'MATCHED') & norm_lbl.isin(POS_LABELS | NEG_LABELS)
+    if exclude_showcase and 'target_id' in df.columns:
+        mask = mask & (df['target_id'].map(normalize_target_id) != SHOWCASE_TARGET_ID)
+    out = df[mask].copy()
+    out['target_bin'] = norm_lbl.loc[out.index].isin(POS_LABELS).astype(int)
+    return out
+
+def fit_grouped_bootstrap_ensemble(X_scaled, y_arr, group_arr, base_params, n_models, seed):
+    rng = np.random.default_rng(seed)
+    u_groups = np.unique(group_arr)
+    models = []
+    for _ in range(n_models):
+        if len(u_groups) > 1:
+            boot_groups = rng.choice(u_groups, size=len(u_groups), replace=True)
+            boot_idx = np.concatenate([np.where(group_arr == g)[0] for g in boot_groups])
+        else:
+            boot_idx = rng.choice(len(y_arr), size=len(y_arr), replace=True)
+        if len(np.unique(y_arr[boot_idx])) < 2:
+            boot_idx = np.arange(len(y_arr))
+        params = dict(base_params)
+        params['random_state'] = int(rng.integers(0, 1_000_000))
+        params['scale_pos_weight'] = float(np.sum(y_arr[boot_idx] == 0)) / max(1, int(np.sum(y_arr[boot_idx] == 1)))
+        m = XGBClassifier(**params)
+        m.fit(X_scaled[boot_idx], y_arr[boot_idx])
+        models.append(m)
+    return models
 
 def _phase(text):
     if _console is not None:
@@ -71,21 +111,21 @@ def get_explanations(df, X_scaled, explainer, feature_cols, top_n=3):
     return factors
 
 def run_ml(args, logger, is_retrain=False):
+    seed = int(getattr(args, 'seed', DEFAULT_SEED))
     base_outputs = getattr(args, 'base_outputs', os.path.join('outputs', '_smoke_test') if getattr(args, 'smoke_test', False) else 'outputs')
     if not os.path.exists(args.input):
         logger.error(f'Input file {args.input} not found')
         return
     _phase('loading features')
-    df = pd.read_csv(args.input)
-    df_matched = df[df['match_status'] == 'MATCHED'].copy()
+    df = pd.read_csv(args.input, dtype={'target_id': str})
+    df_matched = filter_labeled_matched(df, exclude_showcase=True)
     if len(df_matched) == 0:
-        logger.error('No matched signals found for training')
+        logger.error('No matched CONFIRMED or FALSE POSITIVE signals found for training')
         return
-    df_matched['target_bin'] = df_matched['label'].apply(lambda x: 1 if x in ['CONFIRMED', 'CANDIDATE'] else 0)
-    feature_cols = compute_feature_columns(df, exclude_coverage=False)
+    feature_cols = compute_feature_columns(df, exclude_coverage=True)
     X_raw = df_matched[feature_cols].values
     y = df_matched['target_bin'].values
-    groups = df_matched['target_id'].values
+    groups = df_matched['target_id'].astype(str).values
     unique_groups = np.unique(groups)
     unique_classes = np.unique(y)
     class_counts = {int(k): int(v) for k, v in pd.Series(y).value_counts().items()}
@@ -95,33 +135,53 @@ def run_ml(args, logger, is_retrain=False):
         if _console is None or _console.verbose:
             print(f"ERROR: {msg}", flush=True)
         return
-    cv = StratifiedGroupKFold(n_splits=5, shuffle=True, random_state=42)
-    train_idx, test_idx = next(cv.split(X_raw, y, groups))
+    outer_cv = StratifiedGroupKFold(n_splits=5, shuffle=True, random_state=seed)
+    chosen_split = None
+    fallback_split = None
+    for tr_cand, te_cand in outer_cv.split(X_raw, y, groups):
+        if fallback_split is None:
+            fallback_split = (tr_cand, te_cand)
+        if len(np.unique(y[tr_cand])) == 2 and len(np.unique(y[te_cand])) == 2:
+            pos_tr_g = len(np.unique(groups[tr_cand][y[tr_cand] == 1]))
+            neg_tr_g = len(np.unique(groups[tr_cand][y[tr_cand] == 0]))
+            if min(pos_tr_g, neg_tr_g) >= 2:
+                chosen_split = (tr_cand, te_cand)
+                break
+    train_idx, test_idx = chosen_split if chosen_split is not None else fallback_split
     X_train_raw, X_test_raw = X_raw[train_idx], X_raw[test_idx]
     y_train, y_test = y[train_idx], y[test_idx]
-    scale_pipe = get_pipeline()
-    X_train_scaled = scale_pipe.fit_transform(X_train_raw)
-    X_test_scaled = scale_pipe.transform(X_test_raw)
+    train_groups = groups[train_idx]
+    n_pos_tr_g = len(np.unique(train_groups[y_train == 1]))
+    n_neg_tr_g = len(np.unique(train_groups[y_train == 0]))
+    n_inner = min(5, len(np.unique(train_groups)), n_pos_tr_g, n_neg_tr_g)
+    if n_inner < 2 or len(np.unique(y_test)) < 2:
+        msg = f"Insufficient grouped class diversity in train/test split for internal cross-validation (pos_train_stars={n_pos_tr_g}, neg_train_stars={n_neg_tr_g})."
+        logger.error(msg)
+        if _console is None or _console.verbose:
+            print(f"ERROR: {msg}", flush=True)
+        return
+    inner_cv = StratifiedGroupKFold(n_splits=n_inner, shuffle=True, random_state=seed)
+    inner_splits = list(inner_cv.split(X_train_raw, y_train, train_groups))
     ratio = float(np.sum(y_train == 0)) / np.sum(y_train == 1) if np.sum(y_train == 1) > 0 else 1.0
-    xgb = XGBClassifier(random_state=42, eval_metric='logloss', scale_pos_weight=ratio)
+    xgb = XGBClassifier(random_state=seed, eval_metric='logloss', scale_pos_weight=ratio)
     param_grid = {
         'model__n_estimators': [50, 100],
         'model__max_depth': [3, 5],
         'model__learning_rate': [0.1]
     }
     pipe_xgb = get_pipeline(xgb)
-    search = RandomizedSearchCV(pipe_xgb, param_grid, n_iter=2, scoring='roc_auc', cv=cv, random_state=42, n_jobs=1)
+    search = RandomizedSearchCV(pipe_xgb, param_grid, n_iter=2, scoring='roc_auc', cv=inner_splits, random_state=seed, n_jobs=1)
     _phase('training: hyperparameter search')
-    search.fit(X_train_raw, y_train, groups=groups[train_idx])
+    search.fit(X_train_raw, y_train)
     best_xgb_pipe = search.best_estimator_
-    try:
-        from sklearn.frozen import FrozenEstimator
-        xgb_cal_kwargs = {'estimator': FrozenEstimator(best_xgb_pipe), 'method': 'isotonic'}
-    except ImportError:
-        xgb_cal_kwargs = {'estimator': best_xgb_pipe, 'cv': 'prefit', 'method': 'isotonic'}
-    calibrated = CalibratedClassifierCV(**xgb_cal_kwargs)
-    calibrated.fit(X_test_raw, y_test)
-    xgb_shap = XGBClassifier(**best_xgb_pipe.named_steps['model'].get_params())
+    cal_method = 'isotonic' if min(int(np.sum(y_train == 0)), int(np.sum(y_train == 1))) >= 10 else 'sigmoid'
+    calibrated = CalibratedClassifierCV(estimator=clone(best_xgb_pipe), method=cal_method, cv=inner_splits)
+    calibrated.fit(X_train_raw, y_train)
+    scale_pipe = get_pipeline()
+    X_train_scaled = scale_pipe.fit_transform(X_train_raw)
+    X_test_scaled = scale_pipe.transform(X_test_raw)
+    best_model_params = best_xgb_pipe.named_steps['model'].get_params()
+    xgb_shap = XGBClassifier(**best_model_params)
     _phase('computing explanations (SHAP)')
     xgb_shap.fit(X_train_scaled, y_train)
     explainer = shap.TreeExplainer(xgb_shap)
@@ -134,38 +194,49 @@ def run_ml(args, logger, is_retrain=False):
     shap.summary_plot(shap_values, X_test_scaled, feature_names=feature_cols, plot_type='bar', show=False)
     plt.savefig(os.path.join(base_outputs, 'figures', 'shap_bar.png'), bbox_inches='tight')
     plt.close()
-    ensemble_models = []
     _phase('training: bootstrap ensemble')
     n_models = 20
-    for i in range(n_models):
-        unique_groups = np.unique(groups[train_idx])
-        boot_groups = np.random.choice(unique_groups, size=len(unique_groups), replace=True)
-        boot_idx = []
-        for g in boot_groups:
-            boot_idx.extend(np.where(groups[train_idx] == g)[0])
-        boot_idx = np.array(boot_idx)
-        m = XGBClassifier(**best_xgb_pipe.named_steps['model'].get_params())
-        m.fit(X_train_scaled[boot_idx], y_train[boot_idx])
-        ensemble_models.append(m)
-    val_preds = np.array([m.predict_proba(X_train_scaled)[:, 1] for m in ensemble_models])
-    val_mean = np.mean(val_preds, axis=0)
-    val_std = np.std(val_preds, axis=0)
+    n_oof_splits = min(5, len(np.unique(train_groups)))
+    gkf = GroupKFold(n_splits=n_oof_splits)
+    oof_mean = np.zeros(len(y_train), dtype=float)
+    oof_std = np.zeros(len(y_train), dtype=float)
+    for fold_i, (tr_f, va_f) in enumerate(gkf.split(X_train_raw, y_train, groups=train_groups)):
+        if len(np.unique(y_train[tr_f])) < 2:
+            oof_mean[va_f] = float(np.mean(y_train[tr_f]))
+            oof_std[va_f] = 0.20
+            continue
+        fold_scaler = get_pipeline()
+        X_f_tr = fold_scaler.fit_transform(X_train_raw[tr_f])
+        X_f_va = fold_scaler.transform(X_train_raw[va_f])
+        fold_models = fit_grouped_bootstrap_ensemble(
+            X_f_tr, y_train[tr_f], train_groups[tr_f], best_model_params, n_models, seed + fold_i + 1
+        )
+        fold_preds = np.array([fm.predict_proba(X_f_va)[:, 1] for fm in fold_models])
+        oof_mean[va_f] = np.mean(fold_preds, axis=0)
+        oof_std[va_f] = np.std(fold_preds, axis=0)
     t_high, t_low, s_max = 0.8, 0.2, 0.1
+    found_high = False
     for t_h in np.linspace(0.5, 0.95, 10):
         for s_m in np.linspace(0.05, 0.3, 6):
-            accepted = (val_mean >= t_h) & (val_std <= s_m)
+            accepted = (oof_mean >= t_h) & (oof_std <= s_m)
             if np.sum(accepted) > 0:
                 prec = precision_score(y_train[accepted], np.ones(np.sum(accepted)), zero_division=0)
                 if prec >= 0.95:
-                    t_high, s_max = t_h, s_m
+                    t_high, s_max = float(t_h), float(s_m)
+                    found_high = True
                     break
+        if found_high:
+            break
     for t_l in np.linspace(0.5, 0.05, 10):
-        accepted = (val_mean <= t_l) & (val_std <= s_max)
+        accepted = (oof_mean <= t_l) & (oof_std <= s_max)
         if np.sum(accepted) > 0:
             prec = precision_score(1 - y_train[accepted], np.ones(np.sum(accepted)), zero_division=0)
             if prec >= 0.95:
-                t_low = t_l
+                t_low = float(t_l)
                 break
+    ensemble_models = fit_grouped_bootstrap_ensemble(
+        X_train_scaled, y_train, train_groups, best_model_params, n_models, seed
+    )
     test_preds = np.array([m.predict_proba(X_test_scaled)[:, 1] for m in ensemble_models])
     test_mean = np.mean(test_preds, axis=0)
     test_std = np.std(test_preds, axis=0)
@@ -182,7 +253,7 @@ def run_ml(args, logger, is_retrain=False):
     plt.figure()
     covs, precs = [], []
     for t in np.linspace(0.5, 0.99, 20):
-        acc = (val_mean >= t) & (val_std <= s_max)
+        acc = (oof_mean >= t) & (oof_std <= s_max)
         if np.sum(acc) > 0:
             covs.append(np.sum(acc) / len(y_train))
             precs.append(precision_score(y_train[acc], np.ones(np.sum(acc)), zero_division=0))
@@ -191,23 +262,41 @@ def run_ml(args, logger, is_retrain=False):
     plt.ylabel('Precision on Accepted')
     plt.savefig(os.path.join(base_outputs, 'figures', 'coverage_vs_precision.png'))
     plt.close()
-    df_fp = df_matched[df_matched['target_bin'] == 0].copy()
+    df_train_matched = df_matched.iloc[train_idx].copy()
+    df_fp = df_train_matched[df_train_matched['target_bin'] == 0].copy()
     fp_flags = ['koi_fpflag_nt', 'koi_fpflag_ss', 'koi_fpflag_co', 'koi_fpflag_ec']
     fp_models = {}
     fp_metrics = {}
     if len(df_fp) > 0:
-        X_fp = df_fp[feature_cols].values
-        X_fp_scaled = scale_pipe.transform(X_fp)
+        X_fp_raw = df_fp[feature_cols].values
+        X_fp_scaled = scale_pipe.transform(X_fp_raw)
+        groups_fp = df_fp['target_id'].astype(str).values
+        u_fp_groups = np.unique(groups_fp)
         for flag in fp_flags:
             if flag in df_fp.columns:
                 y_flag = df_fp[flag].fillna(0).astype(int).values
-                if np.sum(y_flag) >= 30 and np.sum(y_flag == 0) >= 30:
-                    m = XGBClassifier(random_state=42, eval_metric='logloss')
+                n_pos_fp_g = len(np.unique(groups_fp[y_flag == 1]))
+                n_neg_fp_g = len(np.unique(groups_fp[y_flag == 0]))
+                if np.sum(y_flag) >= 30 and np.sum(y_flag == 0) >= 30 and len(u_fp_groups) >= 2 and min(n_pos_fp_g, n_neg_fp_g) >= 2:
+                    n_fp_splits = min(5, len(u_fp_groups))
+                    fp_gkf = GroupKFold(n_splits=n_fp_splits)
+                    oof_fp = np.zeros(len(y_flag), dtype=float)
+                    for fp_tr, fp_va in fp_gkf.split(X_fp_raw, y_flag, groups=groups_fp):
+                        if len(np.unique(y_flag[fp_tr])) < 2:
+                            oof_fp[fp_va] = float(np.mean(y_flag[fp_tr]))
+                            continue
+                        fp_fold_scaler = get_pipeline()
+                        X_fp_tr_s = fp_fold_scaler.fit_transform(X_fp_raw[fp_tr])
+                        X_fp_va_s = fp_fold_scaler.transform(X_fp_raw[fp_va])
+                        m_fold = XGBClassifier(random_state=seed, eval_metric='logloss')
+                        m_fold.fit(X_fp_tr_s, y_flag[fp_tr])
+                        oof_fp[fp_va] = m_fold.predict_proba(X_fp_va_s)[:, 1]
+                    m = XGBClassifier(random_state=seed, eval_metric='logloss')
                     m.fit(X_fp_scaled, y_flag)
                     fp_models[flag] = m
                     fp_metrics[flag] = {
                         'count': int(np.sum(y_flag)),
-                        'roc_auc': float(roc_auc_score(y_flag, m.predict_proba(X_fp_scaled)[:, 1]))
+                        'roc_auc': float(roc_auc_score(y_flag, oof_fp))
                     }
                 else:
                     logger.info(f'Skipping {flag}: not enough positive/negative examples ({np.sum(y_flag)})')
@@ -297,18 +386,18 @@ def run_ml(args, logger, is_retrain=False):
     _done(logger, 'Training completed.')
 
 def transfer_mode(args, logger):
+    seed = int(getattr(args, 'seed', DEFAULT_SEED))
     base_outputs = getattr(args, 'base_outputs', os.path.join('outputs', '_smoke_test') if getattr(args, 'smoke_test', False) else 'outputs')
     if not args.train_csv or not args.test_csv:
         logger.error('--train-csv and --test-csv required for transfer mode')
         return
     _phase('transfer experiments')
-    df_train = pd.read_csv(args.train_csv)
-    df_test = pd.read_csv(args.test_csv)
-    df_train = df_train[df_train['match_status'] == 'MATCHED'].copy()
-    df_test = df_test[df_test['match_status'] == 'MATCHED'].copy()
-    df_train['target_bin'] = df_train['label'].apply(lambda x: 1 if x in ['CONFIRMED', 'CANDIDATE'] else 0)
-    df_test['target_bin'] = df_test['label'].apply(lambda x: 1 if x in ['CONFIRMED', 'CANDIDATE'] else 0)
-    feature_cols = compute_feature_columns(df_train, exclude_coverage=False, other_cols=df_test.columns)
+    df_train = filter_labeled_matched(pd.read_csv(args.train_csv, dtype={'target_id': str}), exclude_showcase=True)
+    df_test = filter_labeled_matched(pd.read_csv(args.test_csv, dtype={'target_id': str}), exclude_showcase=True)
+    if len(df_train) == 0 or len(df_test) == 0:
+        logger.error('Insufficient matched CONFIRMED or FALSE POSITIVE signals for transfer mode')
+        return
+    feature_cols = compute_feature_columns(df_train, exclude_coverage=True, other_cols=df_test.columns)
     X_train = df_train[feature_cols].values
     y_train = df_train['target_bin'].values
     X_test = df_test[feature_cols].values
@@ -327,26 +416,26 @@ def transfer_mode(args, logger):
     plt.title('KS Shift by Feature (Kepler vs TESS)')
     plt.savefig(os.path.join(base_outputs, 'figures', 'ks_shift_by_feature.png'))
     plt.close()
-    robust_exclude = ['baseline_d', 'transit_count', 'gap_fraction', 'bls_epoch', 'transit_depth_scatter_ppm']
+    robust_exclude = ['baseline_d', 'transit_count', 'gap_fraction', 'bls_epoch', 'depth_scatter_ppm']
     robust_cols = [c for c in feature_cols if c not in robust_exclude]
     robust_idx = [feature_cols.index(c) for c in robust_cols]
     scale_pipe = get_pipeline()
     X_train_scaled = scale_pipe.fit_transform(X_train)
     X_test_scaled = scale_pipe.transform(X_test)
-    xgb1 = XGBClassifier(random_state=42, eval_metric='logloss')
+    xgb1 = XGBClassifier(random_state=seed, eval_metric='logloss')
     xgb1.fit(X_train_scaled, y_train)
     preds1 = xgb1.predict_proba(X_test_scaled)[:, 1]
     auc1 = roc_auc_score(y_test, preds1)
     scale_pipe2 = get_pipeline()
     X_train_rob = scale_pipe2.fit_transform(X_train[:, robust_idx])
     X_test_rob = scale_pipe2.transform(X_test[:, robust_idx])
-    xgb2 = XGBClassifier(random_state=42, eval_metric='logloss')
+    xgb2 = XGBClassifier(random_state=seed, eval_metric='logloss')
     xgb2.fit(X_train_rob, y_train)
     preds2 = xgb2.predict_proba(X_test_rob)[:, 1]
     auc2 = roc_auc_score(y_test, preds2)
-    cv = StratifiedGroupKFold(n_splits=5, shuffle=True, random_state=42)
-    xgb3 = XGBClassifier(random_state=42, eval_metric='logloss')
-    groups_test = df_test['target_id'].values
+    cv = StratifiedGroupKFold(n_splits=5, shuffle=True, random_state=seed)
+    xgb3 = XGBClassifier(random_state=seed, eval_metric='logloss')
+    groups_test = df_test['target_id'].astype(str).values
     cv_preds = np.zeros(len(y_test))
     for tr, ts in cv.split(X_test, y_test, groups_test):
         s = get_pipeline()
@@ -448,6 +537,7 @@ def main():
     parser.add_argument('--train-csv', default='')
     parser.add_argument('--test-csv', default='')
     parser.add_argument('--mode', default='train', choices=['train', 'predict', 'score-file', 'retrain', 'transfer'])
+    parser.add_argument('--seed', type=int, default=DEFAULT_SEED)
     parser.add_argument('--smoke-test', action='store_true', help='[TEST ONLY] Run pipeline in isolated smoke test mode, writing outputs to outputs/_smoke_test/')
     parser.add_argument('--verbose', action='store_true', help='Print detailed output to the console instead of the status bar.')
     args = parser.parse_args()

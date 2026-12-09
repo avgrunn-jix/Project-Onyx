@@ -9,7 +9,7 @@ from matplotlib.ticker import MaxNLocator
 LABELS = {
     'ru': {
         'raw_tall': "Kepler-80 (KIC {sid}): Исходная фотометрия ({n_files} файлов, {n_quarters} уник. кварталов, базлайн {baseline:.1f} д)",
-        'flat_tall': "Сглаженная и выровненная кривая блеска (Flattened, spline window=3.0d)",
+        'flat_tall': "Сглаженная и выровненная кривая блеска (Flattened, Savitzky-Golay window=3.0d)",
         'bls_tall': "Периодограмма BLS (нормализованная мощность SDE = (P - μ)/σ)\nДиапазон поиска: 0.5–100.0 д | Отображаемый фрагмент: 0.5–12.0 д",
         'raw_wide': "Исходная фотометрия",
         'flat_wide': "Сглаженная кривая",
@@ -40,7 +40,7 @@ LABELS = {
     },
     'en': {
         'raw_tall': "Kepler-80 (KIC {sid}): Raw photometry ({n_files} files, {n_quarters} unique quarters, baseline {baseline:.1f} d)",
-        'flat_tall': "Detrended and flattened light curve (Flattened, spline window=3.0d)",
+        'flat_tall': "Detrended and flattened light curve (Flattened, Savitzky-Golay window=3.0d)",
         'bls_tall': "BLS periodogram (normalized power SDE = (P - μ)/σ)\nSearch range: 0.5–100.0 d | Displayed range: 0.5–12.0 d",
         'raw_wide': "Raw photometry",
         'flat_wide': "Detrended light curve",

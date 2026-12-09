@@ -31,6 +31,7 @@ TRANSIT_BINS = [(3, 9), (10, 29), (30, None)]
 MIN_GROUP = 20
 MIN_SHARE_GROUP = 5
 BASELINE_ORDER = ['majority', 'single_feature', 'lr4', 'xgb_ens', 'lgbm_single']
+GUARD_CODE_FILES = ['e34_common.py', 'e34_test.py']
 
 
 class GuardError(RuntimeError):
@@ -45,7 +46,7 @@ def rel(path, repo):
     return str(Path(path).resolve().relative_to(Path(repo).resolve())).replace('\\', '/')
 
 
-def guard(out_dir, repo_root):
+def guard(out_dir, repo_root, split_dir=None, run_dir=None):
     out_dir = Path(out_dir)
     dec = out_dir / cm.DECISION_FILE
     fr = out_dir / cm.FROZEN_FILE
@@ -79,11 +80,52 @@ def guard(out_dir, repo_root):
         path = out_dir / v['model_file']
         if not path.exists():
             problems.append(f"нет файла модели {v['model_file']}")
-        elif ec.sha256_file(path) != v['model_sha256']:
+        elif not ec.hash_matches(path, v['model_sha256']):
             problems.append(f"sha256 модели {v['model_file']} не совпадает с записанным")
+    problems += frozen_input_problems(frozen, out_dir, split_dir, run_dir)
     if problems:
         raise GuardError('; '.join(problems))
     return frozen, commits[0]
+
+
+def check_hash(problems, path, recorded, what):
+    path = Path(path)
+    if not recorded:
+        problems.append(f"в e34_frozen.json нет sha256 для {what}")
+    elif not path.exists():
+        problems.append(f"нет файла {what}: {path}")
+    elif not ec.hash_matches(path, recorded):
+        problems.append(f"sha256 {what} не совпадает с записанным")
+
+
+def frozen_input_problems(frozen, out_dir, split_dir=None, run_dir=None):
+    problems = []
+    data = frozen.get('data', {})
+    if run_dir is not None:
+        check_hash(problems, ec.features_dir(run_dir) / 'features_demo.csv', data.get('features_sha256'), 'features_demo.csv')
+    if split_dir is not None:
+        split_dir = Path(split_dir)
+        check_hash(problems, split_dir / ec.SPLIT_STARS_FILE, data.get('e1_split_stars_sha256'), ec.SPLIT_STARS_FILE)
+        check_hash(problems, split_dir / cm.CALIB_IDS_FILE, data.get('split_calib_ids_sha256'), cm.CALIB_IDS_FILE)
+        check_hash(problems, split_dir / 'e2_best_params.json', data.get('e2_best_params_sha256'), 'e2_best_params.json')
+        prov_path = split_dir / 'e1_provenance.json'
+        if prov_path.exists():
+            prov = json.loads(prov_path.read_text(encoding='utf-8'))
+            outs = prov.get('outputs_sha256', {})
+            for name in (TEST_IDS_FILE, cm.CALIB_IDS_FILE, ec.SPLIT_STARS_FILE):
+                if name in outs:
+                    check_hash(problems, split_dir / name, outs[name], name + ' (e1_provenance.json)')
+    calib_file = frozen.get('calib_predictions_file')
+    if calib_file:
+        check_hash(problems, Path(out_dir) / calib_file, frozen.get('calib_predictions_sha256'), calib_file)
+    code = frozen.get('code_sha256', {})
+    for name in GUARD_CODE_FILES:
+        if name not in code:
+            problems.append(f"в e34_frozen.json нет sha256 кода {name}")
+    here = Path(__file__).resolve().parent
+    for name, sha in sorted(code.items()):
+        check_hash(problems, here / name, sha, 'кода ' + name)
+    return problems
 
 
 def load_models(out_dir, frozen):
@@ -169,7 +211,7 @@ def basic_metrics(y, p, draws):
     return res
 
 
-def threshold_eval(y, p, s, th, draws):
+def threshold_eval(y, p, s, th, draws, groups=None):
     if not th['reachable']:
         return None
     v = cm.verdicts(p, s, th['t_plus'], th['t_minus'], th['s0'])
@@ -184,12 +226,15 @@ def threshold_eval(y, p, s, th, draws):
     miss_in_false = matrix[cm.VERDICT_NEG]['CONFIRMED']
     return {'verdicts': v, 'stats': st, 'coverage_ci': cov, 'precision_ci': prec, 'precision_wilson': wilson_interval(st['n_accepted'] - st['n_errors'], st['n_accepted']) if st['n_accepted'] else (float('nan'), float('nan')),
             'review_ci': rev, 'matrix': matrix, 'fp_in_candidate': (fp_in_cand, n_cand, wilson_interval(fp_in_cand, n_cand) if n_cand else (float('nan'), float('nan'))),
-            'missed_in_false': (miss_in_false, n_false, wilson_interval(miss_in_false, n_false) if n_false else (float('nan'), float('nan')))}
+            'missed_in_false': (miss_in_false, n_false, wilson_interval(miss_in_false, n_false) if n_false else (float('nan'), float('nan'))),
+            'star_level': cm.star_accepted_stats(y, v, groups) if groups is not None else None}
 
 
-def conformal_eval(y, p, cp, draws):
+def conformal_eval(y, p, cp, draws, groups=None):
     st = cm.conformal_stats(y, p, cp)
     out = {'stats': st}
+    if groups is not None:
+        out['star_coverage'] = cm.conformal_star_coverage(y, p, cp, groups)
     for key in ['set_coverage', 'single_share', 'single_error_rate']:
         out[key + '_ci'] = ec.percentile_ci(ci_over(draws, lambda idx: cm.conformal_stats(y[idx], p[idx], cp)[key]))
     return out
@@ -314,7 +359,7 @@ def main(argv=None):
     warnings.filterwarnings('ignore')
     out = Path(args.out_dir)
     try:
-        frozen, decision_commit = guard(out, args.repo_root)
+        frozen, decision_commit = guard(out, args.repo_root, args.split_dir, args.run_dir)
     except GuardError as exc:
         raise SystemExit('e34_test.py отказывается работать: ' + str(exc))
     marker = out / RUN_MARKER
@@ -324,7 +369,7 @@ def main(argv=None):
     tag = f" ({label})" if label else ''
     split = Path(args.split_dir)
     feat_path = ec.features_dir(args.run_dir) / 'features_demo.csv'
-    if ec.sha256_file(feat_path) != frozen['data']['features_sha256']:
+    if not ec.hash_matches(feat_path, frozen['data']['features_sha256']):
         raise SystemExit('e34_test.py отказывается работать: файл признаков отличается от замороженного')
     features = ec.read_features(feat_path)
     cols = frozen['data']['feature_columns']
@@ -339,7 +384,7 @@ def main(argv=None):
             raise SystemExit(f"в бэггинге {k} есть тестовые звёзды")
     started = datetime.now(timezone.utc).isoformat(timespec='seconds')
     head = git(args.repo_root, 'rev-parse', 'HEAD').stdout.strip()
-    ec.write_json(marker, {'started_utc': started, 'head': head, 'decision_commit': decision_commit, 'split_test_ids_sha256': ec.sha256_file(split / TEST_IDS_FILE), 'rerun': bool(label)})
+    ec.write_json(marker, {'started_utc': started, 'head': head, 'decision_commit': decision_commit, 'split_test_ids_sha256': ec.sha256_file_norm(split / TEST_IDS_FILE), 'rerun': bool(label)})
     y = df_te['y'].values.astype(int)
     g = df_te['target_id'].astype(str).values
     tb = np.arange(len(y))
@@ -350,8 +395,8 @@ def main(argv=None):
     th = {k: th_from_json(v) for k, v in frozen['variants']['A0']['thresholds'].items()}
     res = {'label': label, 'n_signals': int(len(y)), 'n_stars': int(len(set(g))), 'n_pos': int(y.sum())}
     lines = [ec.heading(1, 'E3–E4. Единственный расчёт на тестовой части' + tag)]
-    lines.append(f"Скрипт experiments/e34_test.py; защитная проверка пройдена: {cm.DECISION_FILE} закоммичен (последний коммит по файлу {decision_commit[:7]}), рабочее дерево по нему и по {cm.FROZEN_FILE} чистое, sha256 всех {len(frozen['variants']) + len(frozen['baselines'])} моделей совпали. HEAD при запуске: {head[:7]}. Начало: {started}.\n\n")
-    lines.append(f"Тестовая часть: {len(y)} размеченных сигналов на {len(set(g))} звёздах (CONFIRMED {int(y.sum())}, FALSE POSITIVE {int(len(y) - y.sum())}; доля класса 1 = {pct(float(y.mean()))}). Все интервалы, если не сказано иное, — 95% бутстреп по звёздам ({args.n_boot} повторов, seed 42, звезда берётся целиком со всеми сигналами); одни и те же выборки звёзд для всех систем, поэтому разности парные.\n\n")
+    lines.append(f"Скрипт experiments/e34_test.py; защитная проверка пройдена: {cm.DECISION_FILE} закоммичен (последний коммит по файлу {decision_commit[:7]}), рабочее дерево по нему и по {cm.FROZEN_FILE} чистое, sha256 всех {len(frozen['variants']) + len(frozen['baselines'])} моделей, файла признаков, файлов разбиения, параметров E2, калибровочных предсказаний и кода ({', '.join(sorted(frozen.get('code_sha256', {})))}) совпали (окончания строк текстовых файлов приведены к LF). HEAD при запуске: {head[:7]}. Начало: {started}.\n\n")
+    lines.append(f"Тестовая часть: {len(y)} размеченных сигналов на {len(set(g))} звёздах (CONFIRMED {int(y.sum())}, FALSE POSITIVE {int(len(y) - y.sum())}; доля класса 1 = {pct(float(y.mean()))}). Все интервалы, если не сказано иное, — 95% бутстреп по звёздам ({args.n_boot} повторов, seed 42, звезда берётся целиком со всеми сигналами); одни и те же выборки звёзд для всех систем, поэтому разности парные. Интервалы Уилсона — с {cm.WILSON_Z_NOTE}.\n\n")
     bm = basic_metrics(y, pA, draws)
     res['A0_basic'] = {k: {'value': v[0], 'ci': v[1]} for k, v in bm.items()}
     lines.append(ec.heading(2, '5а. Основная система A0'))
@@ -361,7 +406,7 @@ def main(argv=None):
     for k in ['a', 'b', 'c']:
         title = cm.TARGETS[k]['title']
         lines.append(ec.heading(3, title + (' — основная' if k == cm.PRIMARY else ' — дополнительная строка')))
-        ev = threshold_eval(y, pA, sA, th[k], draws)
+        ev = threshold_eval(y, pA, sA, th[k], draws, g)
         if ev is None:
             lines.append('Цель на калибровочной части недостижима: пороги не заморожены, вердиктов нет; на тесте показывается только кривая «риск–охват» (п. 5б).\n\n')
             res['A0_targets'][k] = {'reachable': False}
@@ -375,25 +420,29 @@ def main(argv=None):
         fp, nc, ci1 = ev['fp_in_candidate']
         mi, nf, ci2 = ev['missed_in_false']
         lines.append(f"- Ложноположительные среди вердиктов CANDIDATE (FALSE POSITIVE): {share_text(fp, nc)}.\n")
-        lines.append(f"- Пропущенные среди вердиктов FALSE (CONFIRMED): {share_text(mi, nf)}.\n\n")
+        lines.append(f"- Пропущенные среди вердиктов FALSE (CONFIRMED): {share_text(mi, nf)}.\n")
+        sl = ev['star_level']
+        lines.append(f"- На уровне звёзд: принятые сигналы у {sl['n_stars_accepted']} звёзд из {sl['n_stars']}, звёзд хотя бы с одной ошибкой {sl['n_stars_with_error']}, доля {pct(sl['star_error_rate'])}, верхняя граница Уилсона по звёздам {pct(sl['star_error_wilson_upper'])} (z = 1,96; справочно, критерий цели — по сигналам).\n\n")
         mt = pd.DataFrame([{'Вердикт': verd, 'CONFIRMED': ev['matrix'][verd]['CONFIRMED'], 'FALSE POSITIVE': ev['matrix'][verd]['FALSE POSITIVE'], 'Всего': ev['matrix'][verd]['CONFIRMED'] + ev['matrix'][verd]['FALSE POSITIVE']} for verd in (cm.VERDICT_POS, cm.VERDICT_NEG, cm.VERDICT_REVIEW)])
         lines.append(ec.md_table(mt) + '\n')
         res['A0_targets'][k] = {'reachable': True, 'thresholds': {'t_plus': th[k]['t_plus'], 't_minus': th[k]['t_minus'], 's0': cm.json_float(th[k]['s0'])}, 'stats': st, 'coverage_ci': ev['coverage_ci'], 'precision_ci': ev['precision_ci'],
-                                'precision_wilson': ev['precision_wilson'], 'review_ci': ev['review_ci'], 'matrix': ev['matrix'], 'fp_in_candidate': [fp, nc, list(ci1)], 'missed_in_false': [mi, nf, list(ci2)]}
+                                'precision_wilson': ev['precision_wilson'], 'review_ci': ev['review_ci'], 'matrix': ev['matrix'], 'fp_in_candidate': [fp, nc, list(ci1)], 'missed_in_false': [mi, nf, list(ci2)],
+                                'star_level': ev['star_level'], 'wilson_z': cm.WILSON_Z}
     lines.append(ec.heading(3, 'Конформный вариант (квантили заморожены на калибровке)'))
     rows = []
     res['conformal'] = {}
     for key, cp in frozen['conformal'].items():
         cpf = dict(cp, q0=cm.from_json_float(cp['q0']), q1=cm.from_json_float(cp['q1']))
-        ce = conformal_eval(y, pA, cpf, draws)
+        ce = conformal_eval(y, pA, cpf, draws, g)
         st = ce['stats']
         rows.append({'Вариант': 'общий' if cp['kind'] == 'common' else 'по классам (Mondrian)', 'α': ec.fmt_num(cp['alpha'], 2), 'Цель охвата 1 − α': ec.fmt_num(1 - cp['alpha'], 2),
                      'Фактический охват множеств': ec.fmt_ci(st['set_coverage'], ce['set_coverage_ci']), 'Доля одноэлементных': f"{st['n_single']}/{st['n']} = " + ec.fmt_ci(st['single_share'], ce['single_share_ci']),
                      'Ошибка среди одноэлементных': f"{st['single_errors']}/{st['n_single']} = " + ec.fmt_ci(st['single_error_rate'], ce['single_error_rate_ci']) if st['n_single'] else '—',
-                     'Пустых / двухэлементных': f"{st['n_empty']} / {st['n_both']}"})
+                     'Пустых / двухэлементных': f"{st['n_empty']} / {st['n_both']}",
+                     'Охват по звёздам star_mean / star_all': f"{pct(ce['star_coverage']['star_mean'])} / {pct(ce['star_coverage']['star_all'])}"})
         res['conformal'][key] = {'stats': st, **{k2: v2 for k2, v2 in ce.items() if k2 != 'stats'}}
     lines.append(ec.md_table(pd.DataFrame(rows)))
-    lines.append('\nГарантия split-conformal (охват ≥ 1 − α) — средняя по выборкам калибровки и теста при взаимозаменяемости сигналов; на одной тестовой части фактический охват может быть ниже.\n\n')
+    lines.append('\nГарантия split-conformal (охват ≥ 1 − α) — средняя по выборкам калибровки и теста при взаимозаменяемости сигналов; на одной тестовой части фактический охват может быть ниже. Разбиение выполнено по звёздам, поэтому взаимозаменяемы звёзды, а не сигналы: star_mean — среднее по звёздам долей покрытых сигналов, star_all — доля звёзд, у которых покрыты все сигналы.\n\n')
     lines.append(ec.heading(2, '5б. Кривая «риск–охват» на тесте'))
     grid = np.round(np.linspace(0.05, 1.0, 96), 4)
     rc_rows = []
@@ -421,7 +470,7 @@ def main(argv=None):
         res['risk_coverage'][k] = {k2: {'value': v2[0], 'ci': v2[1]} for k2, v2 in m.items()}
         res['risk_coverage'][k].update({'basic': {k2: {'value': v2[0], 'ci': v2[1]} for k2, v2 in base_basic[k].items()}})
     lines.append(ec.md_table(pd.DataFrame(rc_rows)))
-    lines.append('\nОхват C: принимаются ceil(C·n) сигналов с наибольшей оценкой уверенности, класс по порогу 0,5; при равной оценке — порядок (target_id, signal_index). У эталона (1) все оценки равны, поэтому его риск при любом охвате — доля ошибок в первых сигналах по этому порядку, то есть по сути доля класса меньшинства.\n\n')
+    lines.append('\nОхват C: принимаются ceil(C·n) сигналов с наибольшей оценкой уверенности, класс по порогу 0,5; при равной оценке ожидаемое число ошибок внутри группы совпадающих оценок распределяется поровну (математическое ожидание по случайному порядку). У эталона (1) все оценки равны, поэтому его Risk@C и AURC равны доле его ошибок, то есть доле класса меньшинства на тесте.\n\n')
     rows = []
     for k in BASELINE_ORDER:
         bb = base_basic[k]
@@ -517,7 +566,7 @@ def e4_table(frozen, vp, y, g, tb, draws, label):
     lines.append(ec.md_table(pd.DataFrame(rows)))
     lines.append('\n' + ec.heading(2, 'Разности с A0 (вариант минус A0)'))
     lines.append(ec.md_table(pd.DataFrame(drows)))
-    lines.append(f"\n**Оговорка.** При {len(set(g))} независимых звёздах и {len(y)} сигналах различия вариантов разрешаются плохо: смотреть нужно на парные интервалы разностей, а не на сами точечные разности, и отсутствие различимой разности не означает, что группа признаков бесполезна. A2 удаляет только bls_period_d; производные от периода признаки (например duty_cycle, duration_ratio) остаются, поэтому информация о периоде частично сохраняется. Пороги каждого варианта выбраны на {frozen['data']['n_calib']} сигналах калибровки, их охват на тесте зависит и от модели, и от этого выбора.\n\n")
+    lines.append(f"\n**Оговорка.** При {len(set(g))} независимых звёздах и {len(y)} сигналах различия вариантов разрешаются плохо: смотреть нужно на парные интервалы разностей, а не на сами точечные разности, и отсутствие различимой разности не означает, что группа признаков бесполезна. A2 удаляет bls_period_d и duty_cycle (без duty_cycle период больше не восстанавливается точно как bls_duration_d / duty_cycle), но косвенно он остаётся в bls_duration_d и duration_ratio; A1 удаляет и n_transits_observed; A6 удаляет и производные от параметров звезды implied_radius_rjup и duration_ratio. Пороги каждого варианта выбраны на {frozen['data']['n_calib']} сигналах калибровки, их охват на тесте зависит и от модели, и от этого выбора.\n\n")
     lines.append(ec.heading(2, 'Состав признаков'))
     for k, v in frozen['variants'].items():
         lines.append(f"- {v['title']}: {v['n_features']} признаков — {', '.join(v['features'])}.\n")

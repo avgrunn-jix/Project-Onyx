@@ -21,6 +21,7 @@ import exp_common as ec
 from onyx_report import mean_abs_shap_table, reliability_table, wilson_interval
 
 BASELINES = ['majority', 'single_feature', 'lr4', 'xgb_ens', 'lgbm_single']
+CODE_FILES = ['e34_freeze.py', 'e34_common.py', 'e34_test.py', 'e2_compare.py', 'exp_common.py']
 BASELINE_NAMES = {
     'majority': '(1) всегда класс большинства',
     'single_feature': '(2) один признак',
@@ -45,6 +46,7 @@ def declaration_md():
     for k in ['a', 'b', 'c']:
         lines.append(f"- {t[k]['title']}{' — основная' if t[k]['primary'] else ' — вторичная, дополнительная строка'}.\n")
     lines.append('\nЦель (а) эквивалентна прежнему критерию wilson при целевой точности 0,90: верхняя граница интервала Уилсона доли ошибок ≤ 0,10 ⇔ нижняя граница интервала Уилсона точности ≥ 0,90.\n\n')
+    lines.append(f"Интервал Уилсона везде считается с {cm.WILSON_Z_NOTE}. Критерий цели применяется к сигналам; параллельно приводится справочная оценка на уровне звёзд (число звёзд с принятыми сигналами, звёзд хотя бы с одной ошибкой и верхняя граница Уилсона по звёздам), потому что сигналы одной звезды не независимы. Для конформного варианта, кроме охвата по сигналам, приводится охват по звёздам: среднее по звёздам долей покрытых сигналов (star_mean) и доля звёзд, у которых покрыты все сигналы (star_all).\n\n")
     lines.append(ec.heading(2, 'Правило решения и выбор порогов'))
     lines.append('- CANDIDATE при p̂ ≥ t₊ и s ≤ s₀; FALSE при p̂ ≤ t₋ и s ≤ s₀; иначе REVIEW (функция abstention_masks из onyx_report.py; при t₊ = t₋ = 0,50 сигнал с p̂ = 0,50 получает CANDIDATE, как там).\n')
     lines.append(f"- Сетка: t₊ ∈ {{{', '.join(ec.fmt_num(v, 2) for v in cm.T_PLUS_GRID)}}}; t₋ ∈ {{{', '.join(ec.fmt_num(v, 2) for v in cm.T_MINUS_GRID)}}}; s₀ ∈ {{{', '.join(cm.s0_text(v) for v in cm.S0_GRID)}}}.\n")
@@ -65,7 +67,7 @@ def declaration_md():
     lines.append('5. Одиночный LightGBM без бэггинга с гиперпараметрами E2 (справочная строка).\n\n')
     lines.append(ec.heading(2, 'Абляции E4'))
     lines.append('Для каждого варианта процедура повторяется целиком: подбор гиперпараметров LightGBM строго на обучающей части (12 испытаний, внутренняя StratifiedGroupKFold(3) по звёздам, критерий logloss, seed 42, пространство поиска SPACES[lgbm] из e2_compare.py — функция e2_compare.tune, как в E2), бэггинг 20 моделей на «обучение + валидация», пороги на калибровочной части по основной цели (а). Для A0 подбор повторяется для проверки, а замороженной моделью A0 служит основная система с гиперпараметрами из файла E2. Группы признаков — константы onyx_report.py: GEOMETRY_COLS, CENTROID_COLS, SECONDARY_COLS, STAR_FEATURE_COLS, DIAGNOSTIC_GROUPS.\n\n')
-    lines.append('- A0 полная; A1 без GEOMETRY_COLS (transit_count, gap_fraction); A2 без bls_period_d (производные от периода признаки, например duty_cycle и duration_ratio, остаются); A3 без CENTROID_COLS; A4 без SECONDARY_COLS (в модель из них входят только столбцы, не исключённые onyx_features.py); A5 без обеих групп DIAGNOSTIC_GROUPS; A6 без STAR_FEATURE_COLS; A7 = A5 + A1 + A2 одновременно.\n\n')
+    lines.append('- A0 полная; A1 без transit_count, gap_fraction и n_transits_observed (n_transits_observed почти совпадает с transit_count); A2 без bls_period_d и duty_cycle (иначе период восстанавливается точно как bls_duration_d / duty_cycle; косвенно период остаётся в duration_ratio и bls_duration_d); A3 без CENTROID_COLS; A4 без SECONDARY_COLS (в модель из них входят только столбцы, не исключённые onyx_features.py); A5 = A3 + A4; A6 без STAR_FEATURE_COLS и без производных от параметров звезды implied_radius_rjup и duration_ratio; A7 = A3 + A4 + A1 + A2 одновременно.\n\n')
     lines.append(ec.heading(2, 'Порядок раскрытия теста'))
     lines.append('experiments/e34_test.py читает файл номеров тестовых звёзд только после проверки: этот файл закоммичен, рабочее дерево по нему и по e34_frozen.json чистое, sha256 сохранённых моделей совпадают с записанными в e34_frozen.json. Тест раскрывается один раз; повторный запуск помечается как «повторно, после просмотра теста».\n')
     return ''.join(lines)
@@ -101,7 +103,7 @@ def dump_model(obj, path):
     import joblib
     path.parent.mkdir(parents=True, exist_ok=True)
     joblib.dump(obj, path, compress=0, protocol=4)
-    return ec.sha256_file(path)
+    return ec.sha256_file_norm(path)
 
 
 def coverage_boot(y, v, groups, n_boot, seed):
@@ -123,7 +125,28 @@ def threshold_record(y, p, s, groups, target, n_boot, rows):
     return {'reachable': True, 'n_triples_passing': int(n_ok), 't_plus': best['t_plus'], 't_minus': best['t_minus'], 's0': best['s0'],
             'n': best['n'], 'n_accepted': n_acc, 'n_errors': n_err, 'n_candidate': int(np.sum(v == cm.VERDICT_POS)), 'n_false': int(np.sum(v == cm.VERDICT_NEG)),
             'coverage': best['coverage'], 'coverage_ci_star_boot': cov_ci, 'precision': best['precision'], 'precision_ci_wilson': wilson_interval(n_acc - n_err, n_acc),
-            'precision_ci_star_boot': prec_ci, 'error_wilson_upper': wilson_interval(n_err, n_acc)[1]}
+            'precision_ci_star_boot': prec_ci, 'error_wilson_upper': wilson_interval(n_err, n_acc, z=cm.WILSON_Z)[1], 'wilson_z': cm.WILSON_Z,
+            'star_level': cm.star_accepted_stats(y, v, groups)}
+
+
+def s0_binding_record(p, s, th):
+    if not th.get('reachable'):
+        return {'reachable': False, 'n_pass_p_thresholds': None, 'n_cut_by_s0': None}
+    p = np.asarray(p, dtype=float)
+    n_pass = int(np.sum((p >= th['t_plus']) | (p <= th['t_minus'])))
+    n_acc = int(np.sum(cm.verdicts(p, s, th['t_plus'], th['t_minus'], th['s0']) != cm.VERDICT_REVIEW))
+    return {'reachable': True, 'n_pass_p_thresholds': n_pass, 'n_cut_by_s0': n_pass - n_acc, 's0': th['s0']}
+
+
+def s0_binding_line(binding):
+    parts = []
+    for k in ['a', 'b', 'c']:
+        r = binding[k]
+        if r['reachable']:
+            parts.append(f"{cm.TARGETS[k]['title']}: по p-порогам проходит {r['n_pass_p_thresholds']}, отсекается условием s ≤ s₀ ({cm.s0_text(r['s0'])}) {r['n_cut_by_s0']}")
+        else:
+            parts.append(f"{cm.TARGETS[k]['title']}: пороги не выбраны")
+    return 'Влияние s₀ на калибровочной части (A0; только вывод, правило не менялось). ' + '; '.join(parts) + '.'
 
 
 def lgbm_shap(model, X):
@@ -186,10 +209,12 @@ def q_text(q, nd=4):
 def threshold_line(rec, name):
     if not rec['reachable']:
         return f"- {name}: **цель на калибровочной части недостижима** — ни одна тройка сетки не удовлетворяет критерию; запасные пороги не подставляются, на тесте будет только кривая «риск–охват».\n"
+    sl = rec.get('star_level') or {}
+    star_txt = (f" На уровне звёзд: принятые сигналы у {sl['n_stars_accepted']} звёзд из {sl['n_stars']}, звёзд хотя бы с одной ошибкой {sl['n_stars_with_error']}, верхняя граница Уилсона по звёздам {ec.fmt_num(sl['star_error_wilson_upper'])} (z = 1,96)." if sl else '')
     return (f"- {name}: t₊ = {ec.fmt_num(rec['t_plus'], 2)}, t₋ = {ec.fmt_num(rec['t_minus'], 2)}, s₀ = {cm.s0_text(rec['s0'])}; принято {rec['n_accepted']} из {rec['n']} "
             f"(CANDIDATE {rec['n_candidate']}, FALSE {rec['n_false']}), ошибок {rec['n_errors']}; охват {ec.fmt_ci(rec['coverage'], rec['coverage_ci_star_boot'])} (бутстреп по звёздам); "
             f"точность на принятых {ec.fmt_num(rec['precision'])} (Уилсон {ec.fmt_num(rec['precision_ci_wilson'][0])}; {ec.fmt_num(rec['precision_ci_wilson'][1])}; бутстреп по звёздам {ec.fmt_num(rec['precision_ci_star_boot'][0])}; {ec.fmt_num(rec['precision_ci_star_boot'][1])}); "
-            f"верхняя граница Уилсона доли ошибок {ec.fmt_num(rec['error_wilson_upper'])}; троек, удовлетворяющих критерию: {rec['n_triples_passing']}.\n")
+            f"верхняя граница Уилсона доли ошибок {ec.fmt_num(rec['error_wilson_upper'])} (z = 1,96); троек, удовлетворяющих критерию: {rec['n_triples_passing']}.{star_txt}\n")
 
 
 def results_md(fr, calib_df, rel_calib, shap_tab):
@@ -202,7 +227,8 @@ def results_md(fr, calib_df, rel_calib, shap_tab):
     lines.append(ec.heading(3, 'Пороги основной системы A0'))
     for k in ['a', 'b', 'c']:
         lines.append(threshold_line(a0['thresholds'][k], cm.TARGETS[k]['title']))
-    lines.append(f"\n**Оговорка.** Пороги выбраны перебором {len(cm.T_PLUS_GRID) * len(cm.T_MINUS_GRID) * len(cm.S0_GRID)} троек на {d['n_calib']} сигналах ({d['n_calib_stars']} звёздах) и проверены на тех же сигналах, поэтому охват и точность на калибровке оптимистичны (выбор по максимуму на малой выборке); несмещённая оценка — только тестовая часть. Интервал Уилсона считает сигналы независимыми, хотя часть звёзд даёт несколько сигналов.\n\n")
+    lines.append('\n' + s0_binding_line(fr['s0_binding']))
+    lines.append(f"\n**Оговорка.** Пороги выбраны перебором {len(cm.T_PLUS_GRID) * len(cm.T_MINUS_GRID) * len(cm.S0_GRID)} троек на {d['n_calib']} сигналах ({d['n_calib_stars']} звёздах) и проверены на тех же сигналах, поэтому охват и точность на калибровке оптимистичны (выбор по максимуму на малой выборке); несмещённая оценка — только тестовая часть. Интервал Уилсона считает сигналы независимыми, хотя часть звёзд даёт несколько сигналов; поэтому рядом приведена оценка по звёздам. Интервал Уилсона — с {cm.WILSON_Z_NOTE}.\n\n")
     lines.append(ec.heading(3, 'Конформный вариант A0'))
     rows = []
     for key, c in fr['conformal'].items():
@@ -210,9 +236,10 @@ def results_md(fr, calib_df, rel_calib, shap_tab):
         rows.append({'Вариант': ('общий' if c['kind'] == 'common' else 'по классам (Mondrian)'), 'α': ec.fmt_num(c['alpha'], 2),
                      'q̂ (класс 0 / класс 1)': f"{q_text(c['q0'])} / {q_text(c['q1'])}",
                      'Охват множеств на калибровке': ec.fmt_num(st['set_coverage']), 'Одноэлементных': f"{st['n_single']} из {st['n']}", 'Ошибок среди одноэлементных': st['single_errors'],
-                     'Пустых / двухэлементных': f"{st['n_empty']} / {st['n_both']}"})
+                     'Пустых / двухэлементных': f"{st['n_empty']} / {st['n_both']}",
+                     'Охват по звёздам star_mean / star_all': (f"{ec.fmt_num(c['calib_star_coverage']['star_mean'])} / {ec.fmt_num(c['calib_star_coverage']['star_all'])}" if c.get('calib_star_coverage') else 'н/д')})
     lines.append(ec.md_table(pd.DataFrame(rows)))
-    lines.append('\nНа калибровочной части охват множеств не ниже 1 − α по построению; проверка — на тесте.\n\n')
+    lines.append('\nНа калибровочной части охват множеств не ниже 1 − α по построению; проверка — на тесте. Обменность при разбиении по звёздам выполняется для звёзд, а не для сигналов, поэтому охват по звёздам приведён справочно.\n\n')
     lines.append(ec.heading(3, 'Калибровочная диаграмма A0 на калибровочной части (5 корзин)'))
     lines.append(ec.md_table(rel_calib))
     lines.append(f"\nОценка Брайера на калибровке: {ec.fmt_num(fr['calib_brier_A0'])}. Перекалибровка не выполнялась. Рисунок: reliability_calib.png.\n\n")
@@ -306,11 +333,13 @@ def main(argv=None):
             raise SystemExit('bagging used stars outside the fit part')
         print(key, len(var['features']), 'thresholds a:', {k: th['a'].get(k) for k in ['t_plus', 't_minus', 's0', 'coverage', 'precision']}, flush=True)
     pA, sA = calib['p_A0'].values, calib['s_A0'].values
+    s0_binding = {k: s0_binding_record(pA, sA, vrec['A0']['thresholds'][k]) for k in cm.TARGETS}
     conformal = {}
     for kind in cm.CONFORMAL_KINDS:
         for alpha in cm.CONFORMAL_ALPHAS:
             cp = cm.fit_conformal(yc, pA, alpha, kind)
             cp['calib_stats'] = cm.conformal_stats(yc, pA, cp)
+            cp['calib_star_coverage'] = cm.conformal_star_coverage(yc, pA, cp, gc)
             conformal[f"{kind}_{alpha:.2f}"] = cp
             calib[f"conformal_{kind}_{alpha:.2f}"] = cm.conformal_verdicts(pA, cp)
     base = {}
@@ -346,9 +375,9 @@ def main(argv=None):
         'seed': ec.SEED,
         'system': {'name': 'бэггинг LightGBM по звёздам', 'n_models': cm.N_BAG, 'imputation': 'median', 'transform': 'нет', 'fit_parts': [ec.PART_TRAIN, ec.PART_VAL],
                    'p_hat': 'среднее вероятностей моделей', 's': 'стандартное отклонение вероятностей между моделями (ddof=0)'},
-        'data': {'features_file': display_path(feat_path), 'features_sha256': ec.sha256_file(feat_path),
-                 'e1_split_stars_sha256': ec.sha256_file(split / ec.SPLIT_STARS_FILE), 'split_calib_ids_sha256': ec.sha256_file(split / cm.CALIB_IDS_FILE),
-                 'e2_best_params_sha256': ec.sha256_file(params_path), 'feature_columns': cols,
+        'data': {'features_file': display_path(feat_path), 'features_sha256': ec.sha256_file_norm(feat_path),
+                 'e1_split_stars_sha256': ec.sha256_file_norm(split / ec.SPLIT_STARS_FILE), 'split_calib_ids_sha256': ec.sha256_file_norm(split / cm.CALIB_IDS_FILE),
+                 'e2_best_params_sha256': ec.sha256_file_norm(params_path), 'hash_method': 'sha256_file_norm', 'feature_columns': cols,
                  'n_train': int(len(df_tr)), 'n_fit': int(len(df_fit)), 'n_fit_stars': int(len(set(gf))), 'n_fit_pos': int(yf.sum()),
                  'n_calib': int(len(df_ca)), 'n_calib_stars': int(len(set(gc))), 'n_calib_pos': int(yc.sum()),
                  'fit_signal_ids_sha256': ids_sha(list(df_fit['signal_id'])), 'calib_signal_ids_sha256': ids_sha(list(df_ca['signal_id']))},
@@ -356,18 +385,20 @@ def main(argv=None):
         'targets': cm.TARGETS, 'primary_target': cm.PRIMARY,
         'rankings': cm.RANKINGS,
         'variants': vrec,
+        's0_binding': s0_binding,
         'conformal': conformal,
         'baselines': brec,
         'shap_a0_top10': [{'feature': r['Признак'], 'mean_abs_shap': r['mean_abs_shap'], 'share': r['Доля от суммы по всем признакам']} for _, r in shap_tab.head(10).iterrows()],
         'calib_brier_A0': ec.brier(yc, pA),
-        'calib_predictions_file': cm.CALIB_PRED_FILE, 'calib_predictions_sha256': ec.sha256_file(calib_path),
-        'code_sha256': {n: ec.sha256_file(Path(__file__).resolve().parent / n) for n in ['e34_freeze.py', 'e34_common.py', 'e2_compare.py', 'exp_common.py']},
+        'calib_predictions_file': cm.CALIB_PRED_FILE, 'calib_predictions_sha256': ec.sha256_file_norm(calib_path),
+        'wilson_z': cm.WILSON_Z,
+        'code_sha256': {n: ec.sha256_file_norm(Path(__file__).resolve().parent / n) for n in CODE_FILES},
         'packages': ec.package_versions(),
     }
     fr = py(fr)
     ec.write_json(out / cm.FROZEN_FILE, fr)
     ec.write_text(out / cm.DECISION_FILE, declaration_md() + results_md(fr, calib, rel_calib, shap_tab))
-    print('frozen.json sha256', ec.sha256_file(out / cm.FROZEN_FILE), 'calib sha256', fr['calib_predictions_sha256'], flush=True)
+    print('frozen.json sha256', ec.sha256_file_norm(out / cm.FROZEN_FILE), 'calib sha256', fr['calib_predictions_sha256'], flush=True)
 
 
 if __name__ == '__main__':

@@ -271,7 +271,8 @@ def test_report_has_threshold_selection_subsection(fixes_default_report):
     sub = _section(sec3, 'Подбор порогов отказа от решения', 'Абляции признаков')
     ws = fixes_default_report['ws']
     feats = ws['features']
-    n_train = int(((feats['target_id'].isin(ws['groups']['tr_m'])) & (feats['match_status'] == 'MATCHED')).sum())
+    # v9: KOI-CANDIDATE signals are excluded from demo training, so they are not counted in OOF
+    n_train = int(((feats['target_id'].isin(ws['groups']['tr_m'])) & (feats['match_status'] == 'MATCHED') & (feats['label'] != 'CANDIDATE')).sum())
     assert f"OOF-сигналов: {n_train};" in sub
     for needle in ['OOF-охват:', 'OOF-точность на принятых:', 'сработавшая ветка:', 'критерий: point', '95% ДИ Уилсона',
                    '| OOF обучающей половины | 1.00 | 0.50 / 0.50 |', '| Контрольная половина (без Kepler-80) | 1.00 | 0.90 / 0.10 |',

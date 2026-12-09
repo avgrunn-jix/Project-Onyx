@@ -28,7 +28,19 @@ from xgboost import XGBClassifier
 import shap
 from onyx_report import format_share, inverted_star_rates, STAR_FEATURE_COLS, SEARCH_MAX_PERIOD_D, SEARCH_MIN_PERIOD_D, ablation_feature_sets, brier_score, build_koi_recovery, ci_text, oriented_auc, reliability_table, summarize_koi_recovery
 from onyx_report import mean_abs_shap_table, top_feature_label, CENTROID_COLS, SECONDARY_COLS, FULL_QUARTERS, ablation_skipped_notes, actual_balance_tables, coverage_precision_table, select_abstention_thresholds, threshold_selection_line
-from onyx_features import COVERAGE_COLS, PipelineVersionError, build_pipeline_version, check_pipeline_version, compute_feature_columns
+from onyx_features import (
+    COVERAGE_COLS,
+    PipelineVersionError,
+    build_pipeline_version,
+    check_pipeline_version,
+    compute_extraction_counts,
+    compute_feature_columns,
+    save_koi_catalog_snapshot,
+    save_targets_manifest,
+    sha256_file_norm,
+    utc_now_iso,
+    write_extraction_manifest,
+)
 from onyx_showcase import render_showcase
 
 plt.rcParams['font.sans-serif'] = ['DejaVu Sans', 'Arial', 'Segoe UI']
@@ -69,6 +81,17 @@ ARTIFACT_FILTER_CONFIG = {
     'max_period_days': 90.0,
     'max_signals_per_star_in_top': 1
 }
+
+LABELED_POS_SET = {'CONFIRMED'}
+LABELED_NEG_SET = {'FALSE POSITIVE', 'FALSE_POSITIVE'}
+
+def encode_target_bin(val):
+    s = str(val).strip().upper()
+    if s in LABELED_POS_SET:
+        return 1
+    if s in LABELED_NEG_SET:
+        return 0
+    return -1
 
 def verify_eb_catalog(catalog_path):
     if not os.path.exists(catalog_path) or os.path.getsize(catalog_path) == 0:
@@ -114,9 +137,7 @@ def compute_immutability_hashes(base_dir):
             full_p = os.path.join(root, f)
             rel_p = os.path.relpath(full_p, base_dir)
             try:
-                with open(full_p, 'rb') as fp:
-                    h = hashlib.sha256(fp.read()).hexdigest()
-                hashes[rel_p] = h
+                hashes[rel_p] = sha256_file_norm(full_p)
             except Exception:
                 pass
     return hashes
@@ -489,18 +510,14 @@ def train_and_eval_pipeline(df_train_signals, df_test_signals, feature_cols, see
             'oof_precision': float('nan'), 'oof_precision_ci': (0.0, 0.0),
             'oof_mean': np.zeros(0), 'oof_std': np.zeros(0), 'oof_y': np.zeros(0, dtype=int),
         })
-    scale_pipe = get_ml_pipeline()
-    if len(df_train_signals) > 0:
-        fit_data = df_train_signals[feature_cols].values
-    elif full_features_pool is not None and len(full_features_pool) > 0:
-        fit_data = full_features_pool[feature_cols].values
-    else:
-        fit_data = np.zeros((1, len(feature_cols)))
-    scale_pipe.fit(fit_data)
-    X_ts = df_test_signals[feature_cols].values if len(df_test_signals) > 0 else np.zeros((0, len(feature_cols)))
-    X_ts_scaled = scale_pipe.transform(X_ts) if len(X_ts) > 0 else np.zeros((0, len(feature_cols)))
 
     if len(df_train_signals) == 0:
+        scale_pipe = get_ml_pipeline()
+        if full_features_pool is not None and len(full_features_pool) > 0:
+            fit_data = full_features_pool[feature_cols].values
+        else:
+            fit_data = np.zeros((1, len(feature_cols)))
+        scale_pipe.fit(fit_data)
         emit("  ВНИМАНИЕ: Обучающий набор сигналов пуст (0 сигналов). Оценка качества модели и присвоение вердиктов пропущены.")
         df_res = df_test_signals.copy()
         df_res['p_mean'] = np.nan
@@ -518,11 +535,13 @@ def train_and_eval_pipeline(df_train_signals, df_test_signals, feature_cols, see
     min_count = min(class_counts.values()) if class_counts else 0
 
     if len(unique_classes) < 2 or min_count < 5:
-        classes_str = ', '.join([f"класс {c} ({'CONFIRMED/CANDIDATE' if c==1 else 'FALSE_POSITIVE'}): {class_counts.get(c, 0)}" for c in [1, 0]])
+        scale_pipe = get_ml_pipeline()
+        scale_pipe.fit(X_tr)
+        classes_str = ', '.join([f"класс {c} ({'CONFIRMED' if c==1 else 'FALSE_POSITIVE'}): {class_counts.get(c, 0)}" for c in [1, 0]])
         emit(f"  ВНИМАНИЕ: Обучение невозможно: в обучающей части классы: {classes_str}, всего сигналов: {len(y_tr)} (требуется как минимум 2 класса и не менее 5 сигналов каждого класса).")
         emit("  Сводка по классам в обучающей части:")
         for c in [1, 0]:
-            c_desc = 'CONFIRMED/CANDIDATE' if c == 1 else 'FALSE_POSITIVE'
+            c_desc = 'CONFIRMED' if c == 1 else 'FALSE_POSITIVE'
             emit(f"    Класс {c} ({c_desc}): {class_counts.get(c, 0)} сигналов")
         emit("  Оценка качества модели и присвоение вердиктов пропущены.")
         df_res = df_test_signals.copy()
@@ -532,7 +551,6 @@ def train_and_eval_pipeline(df_train_signals, df_test_signals, feature_cols, see
         df_res['shap_top3'] = ['нет_модели'] * len(df_test_signals)
         return df_res, None, None, scale_pipe, (0.75, 0.25, 0.35)
 
-    X_tr_scaled = scale_pipe.transform(X_tr)
     ratio = float(np.sum(y_tr == 0)) / np.sum(y_tr == 1) if np.sum(y_tr == 1) > 0 else 1.0
 
     unique_groups = np.unique(groups_tr)
@@ -543,28 +561,32 @@ def train_and_eval_pipeline(df_train_signals, df_test_signals, feature_cols, see
     n_models = min(20, max(5, len(y_tr) * 2))
     if n_splits >= 2:
         gkf = GroupKFold(n_splits=n_splits)
-        for tr_g_idx, val_g_idx in gkf.split(X_tr_scaled, y_tr, groups=groups_tr):
+        for tr_g_idx, val_g_idx in gkf.split(X_tr, y_tr, groups=groups_tr):
             if len(np.unique(y_tr[tr_g_idx])) < 2:
                 oof_mean[val_g_idx] = float(np.mean(y_tr[tr_g_idx]))
                 oof_std[val_g_idx] = 0.20
                 continue
-            r_fold = float(np.sum(y_tr[tr_g_idx] == 0)) / max(1, np.sum(y_tr[tr_g_idx] == 1))
+            fold_scale_pipe = get_ml_pipeline()
+            X_fold_tr_scaled = fold_scale_pipe.fit_transform(X_tr[tr_g_idx])
+            X_fold_val_scaled = fold_scale_pipe.transform(X_tr[val_g_idx])
+            y_fold_tr = y_tr[tr_g_idx]
+            g_fold_tr = groups_tr[tr_g_idx]
+            r_fold = float(np.sum(y_fold_tr == 0)) / max(1, np.sum(y_fold_tr == 1))
             fold_models = []
             rng_fold = np.random.RandomState(seed)
-            u_fold_groups = np.unique(groups_tr[tr_g_idx])
+            u_fold_groups = np.unique(g_fold_tr)
             n_fold_m = n_models
             for _ in range(n_fold_m):
                 b_g = rng_fold.choice(u_fold_groups, size=len(u_fold_groups), replace=True)
-                b_idx = []
+                b_local_idx = []
                 for g in b_g:
-                    b_idx.extend(np.where(groups_tr == g)[0])
-                b_idx = [i for i in b_idx if i in tr_g_idx]
-                if len(np.unique(y_tr[b_idx])) < 2:
-                    b_idx = tr_g_idx
+                    b_local_idx.extend(np.where(g_fold_tr == g)[0])
+                if len(np.unique(y_fold_tr[b_local_idx])) < 2:
+                    b_local_idx = np.arange(len(y_fold_tr))
                 mf = XGBClassifier(n_estimators=60, max_depth=4, learning_rate=0.08, scale_pos_weight=r_fold, random_state=int(rng_fold.randint(10000)), eval_metric='logloss')
-                mf.fit(X_tr_scaled[b_idx], y_tr[b_idx])
+                mf.fit(X_fold_tr_scaled[b_local_idx], y_fold_tr[b_local_idx])
                 fold_models.append(mf)
-            val_preds = np.array([mf.predict_proba(X_tr_scaled[val_g_idx])[:, 1] for mf in fold_models])
+            val_preds = np.array([mf.predict_proba(X_fold_val_scaled)[:, 1] for mf in fold_models])
             oof_mean[val_g_idx] = np.mean(val_preds, axis=0)
             oof_std[val_g_idx] = np.std(val_preds, axis=0)
     else:
@@ -577,6 +599,11 @@ def train_and_eval_pipeline(df_train_signals, df_test_signals, feature_cols, see
         info.update({'oof_mean': np.array(oof_mean, dtype=float), 'oof_std': np.array(oof_std, dtype=float), 'oof_y': np.array(y_tr).astype(int)})
 
     t_high, t_low, s_max = best_thres
+
+    scale_pipe = get_ml_pipeline()
+    X_tr_scaled = scale_pipe.fit_transform(X_tr)
+    X_ts = df_test_signals[feature_cols].values if len(df_test_signals) > 0 else np.zeros((0, len(feature_cols)))
+    X_ts_scaled = scale_pipe.transform(X_ts) if len(X_ts) > 0 else np.zeros((0, len(feature_cols)))
 
     xgb_base = XGBClassifier(n_estimators=100, max_depth=4, learning_rate=0.08, scale_pos_weight=ratio, random_state=seed, eval_metric='logloss')
     xgb_base.fit(X_tr_scaled, y_tr)
@@ -598,24 +625,30 @@ def train_and_eval_pipeline(df_train_signals, df_test_signals, feature_cols, see
         ensemble_models.append(m)
 
     explainer = shap.TreeExplainer(xgb_base)
-    test_preds = np.array([m.predict_proba(X_ts_scaled)[:, 1] for m in ensemble_models])
-    test_mean = np.mean(test_preds, axis=0)
-    test_std = np.std(test_preds, axis=0)
-    decisions = np.array(['REVIEW'] * len(df_test_signals), dtype=object)
-    decisions[(test_mean >= t_high) & (test_std <= s_max)] = 'CANDIDATE'
-    decisions[(test_mean <= t_low) & (test_std <= s_max)] = 'FALSE_POSITIVE'
+    if len(X_ts_scaled) > 0:
+        test_preds = np.array([m.predict_proba(X_ts_scaled)[:, 1] for m in ensemble_models])
+        test_mean = np.mean(test_preds, axis=0)
+        test_std = np.std(test_preds, axis=0)
+        decisions = np.array(['REVIEW'] * len(df_test_signals), dtype=object)
+        decisions[(test_mean >= t_high) & (test_std <= s_max)] = 'CANDIDATE'
+        decisions[(test_mean <= t_low) & (test_std <= s_max)] = 'FALSE_POSITIVE'
 
-    shap_vals = explainer.shap_values(X_ts_scaled)
-    top_factors = []
-    for i in range(len(df_test_signals)):
-        sv = shap_vals[i]
-        top_idx = np.argsort(np.abs(sv))[-3:][::-1]
-        reasons = []
-        for idx in top_idx:
-            val = df_test_signals.iloc[i][feature_cols[idx]]
-            impact = 'positive' if sv[idx] > 0 else 'negative'
-            reasons.append(f"{feature_cols[idx]}={val:.4g}({impact})")
-        top_factors.append(' | '.join(reasons))
+        shap_vals = explainer.shap_values(X_ts_scaled)
+        top_factors = []
+        for i in range(len(df_test_signals)):
+            sv = shap_vals[i]
+            top_idx = np.argsort(np.abs(sv))[-3:][::-1]
+            reasons = []
+            for idx in top_idx:
+                val = df_test_signals.iloc[i][feature_cols[idx]]
+                impact = 'positive' if sv[idx] > 0 else 'negative'
+                reasons.append(f"{feature_cols[idx]}={val:.4g}({impact})")
+            top_factors.append(' | '.join(reasons))
+    else:
+        test_mean = np.zeros(0, dtype=float)
+        test_std = np.zeros(0, dtype=float)
+        decisions = np.zeros(0, dtype=object)
+        top_factors = []
 
     df_res = df_test_signals.copy()
     df_res['p_mean'] = test_mean
@@ -682,19 +715,26 @@ def train_signal_noise(df_real, df_noise, feature_cols, seed):
     counts = {1: int(np.sum(y == 1)), 0: int(np.sum(y == 0))}
     if min(counts.values()) < NOISE_MIN_PER_CLASS:
         return None, counts
-    scaler = get_ml_pipeline()
-    X = scaler.fit_transform(df.reindex(columns=cols).values.astype(float))
+    X_raw = df.reindex(columns=cols).values.astype(float)
     n_models = min(20, max(5, len(y) * 2))
     oof = np.zeros(len(y))
     n_splits = min(5, len(np.unique(groups)))
-    for tr_idx, va_idx in GroupKFold(n_splits=n_splits).split(X, y, groups=groups):
-        if len(np.unique(y[tr_idx])) < 2:
-            oof[va_idx] = float(np.mean(y[tr_idx]))
-            continue
-        fold_models = fit_bootstrap_ensemble(X[tr_idx], y[tr_idx], groups[tr_idx], seed, n_models)
-        oof[va_idx] = ensemble_mean(fold_models, X[va_idx])
+    if n_splits >= 2:
+        for tr_idx, va_idx in GroupKFold(n_splits=n_splits).split(X_raw, y, groups=groups):
+            if len(np.unique(y[tr_idx])) < 2:
+                oof[va_idx] = float(np.mean(y[tr_idx]))
+                continue
+            fold_scaler = get_ml_pipeline()
+            X_fold_tr = fold_scaler.fit_transform(X_raw[tr_idx])
+            X_fold_va = fold_scaler.transform(X_raw[va_idx])
+            fold_models = fit_bootstrap_ensemble(X_fold_tr, y[tr_idx], groups[tr_idx], seed, n_models)
+            oof[va_idx] = ensemble_mean(fold_models, X_fold_va)
+    else:
+        oof[:] = float(np.mean(y))
     threshold = choose_real_threshold(oof, y)
-    models = fit_bootstrap_ensemble(X, y, groups, seed, n_models)
+    scaler = get_ml_pipeline()
+    X_full_scaled = scaler.fit_transform(X_raw)
+    models = fit_bootstrap_ensemble(X_full_scaled, y, groups, seed, n_models)
     oof_noise = oof[y == 0]
     oof_real = oof[y == 1]
     return {
@@ -773,7 +813,7 @@ def evaluate_ablation(feats, df_train, df_ctrl_all, ctrl_stars, showcase_id, see
     pred, model, explainer, scaler, _ = train_and_eval_pipeline(df_train, df_ctrl_all, feats, seed, full_features_pool=full_pool, target_precision=target_precision, threshold_criterion=threshold_criterion)
     if model is None:
         return None
-    sub = pred[(pred['target_id'].isin(ctrl_stars)) & (pred['target_id'] != showcase_id) & (pred['match_status'] == 'MATCHED')].copy()
+    sub = pred[(pred['target_id'].isin(ctrl_stars)) & (pred['target_id'] != showcase_id) & (pred['match_status'] == 'MATCHED') & (pred['target_bin'].isin([0, 1]))].copy()
     if len(sub) == 0 or np.isnan(sub['p_mean'].values).all():
         return None
     y = sub['target_bin'].values
@@ -876,8 +916,11 @@ def main():
     parser.add_argument('--allow-legacy', action='store_true', help='Resume extraction into a features file whose pipeline_version differs or is missing, with a warning.')
     parser.add_argument('--inverted-control', action='store_true', help='Pass --inverted-control to the extractor: also search 2 - flux of each processed light curve and write features_demo*_inverted.csv.')
     parser.add_argument('--balance-halves', action='store_true', help='Trim the four star groups to the size of the smallest one (previous behaviour).')
+    parser.add_argument('--checkpoint-every', type=int, default=250)
     parser.add_argument('--verbose', action='store_true', help='Print detailed output to the console instead of the progress bar.')
     args = parser.parse_args()
+    demo_utc_started_at = utc_now_iso()
+    demo_cli_args = list(sys.argv[1:])
     global _console, _logger, _verbose
     onyx_console.set_verbose_env(args.verbose)
     _verbose = onyx_console.is_verbose(args.verbose)
@@ -995,6 +1038,17 @@ def main():
         with open(targets_demo_file, 'w', encoding='utf-8') as f:
             for sid in all_selected_stars:
                 f.write(f"{sid}\n")
+        save_koi_catalog_snapshot(labels_df, out_dir)
+        planned_group_map = plan_group_map(tr_marked, ctrl_marked, tr_unmarked, ctrl_unmarked)
+        manifest_rows = [
+            {
+                'target_id': str(sid),
+                'star_type': planned_group_map.get(str(sid), ('MARKED' if sid in marked_ids else 'UNMARKED', ''))[0],
+                'split': planned_group_map.get(str(sid), ('', ''))[1].lower(),
+            }
+            for sid in all_selected_stars
+        ]
+        save_targets_manifest(manifest_rows, out_dir)
 
     features_demo_csv = os.path.join(out_dir, f"features_demo{file_suffix}.csv")
     failed_csv = os.path.join(out_dir, f"features_demo{file_suffix}_failed.csv")
@@ -1016,6 +1070,8 @@ def main():
         targets_to_run = [sid for sid in all_selected_stars if sid not in already_done_stars]
         emit(f"\nСостояние выборки перед извлечением: всего по плану {len(all_selected_stars)} звёзд, уже обработано ранее: {len(all_selected_stars) - len(targets_to_run)}, осталось обработать: {len(targets_to_run)}")
 
+    extraction_utc_started_at = demo_utc_started_at
+    extraction_utc_finished_at = None
     if len(targets_to_run) > 0:
         try:
             ver_note = check_pipeline_version(features_demo_csv, pipeline_ver, allow_legacy=args.allow_legacy)
@@ -1041,7 +1097,8 @@ def main():
             '--flatten-days', str(args.flatten_days),
             '--max-signals', str(args.max_signals),
             '--cache-dir', args.cache_dir,
-            '--min-free-gb', str(args.min_free_gb)
+            '--min-free-gb', str(args.min_free_gb),
+            '--checkpoint-every', str(args.checkpoint_every),
         ]
         if args.quick:
             cmd_ext.append('--quick')
@@ -1053,7 +1110,9 @@ def main():
             cmd_ext.append('--inverted-control')
         emit(f"Запуск извлечения признаков для {len(targets_to_run)} звёзд...")
         phase('extracting features')
+        extraction_utc_started_at = utc_now_iso()
         run_child(cmd_ext, check=True)
+        extraction_utc_finished_at = utc_now_iso()
         annotate_failed_table(failed_csv, plan_group_map(tr_marked, ctrl_marked, tr_unmarked, ctrl_unmarked))
 
     if not os.path.exists(features_demo_csv) or os.path.getsize(features_demo_csv) == 0:
@@ -1237,8 +1296,29 @@ def main():
     df_diag_md = pd.DataFrame(diag_rows_md)
     diag_csv_out = os.path.join(out_dir, f"diagnostics_stars{out_suffix}.csv")
     df_diag_csv.to_csv(diag_csv_out, index=False, encoding='utf-8')
+    if not args.report_only:
+        manifest_finished_at = extraction_utc_finished_at if extraction_utc_finished_at is not None else utc_now_iso()
+        candidate_artifacts = [
+            os.path.join(out_dir, 'koi_catalog_snapshot.csv'),
+            os.path.join(out_dir, 'targets_manifest.csv'),
+            features_demo_csv,
+            diag_source_csv,
+            diag_csv_out,
+            failed_csv,
+            inverted_csv,
+        ]
+        manifest_counts = compute_extraction_counts(len(all_selected_stars), features_demo_csv, diag_source_csv, failed_csv)
+        write_extraction_manifest(
+            out_dir,
+            pipeline_ver,
+            extraction_utc_started_at,
+            manifest_finished_at,
+            demo_cli_args,
+            manifest_counts,
+            candidate_artifacts,
+        )
 
-    df_features['target_bin'] = df_features['label'].apply(lambda x: 1 if str(x).upper() in ['CONFIRMED', 'CANDIDATE'] else 0)
+    df_features['target_bin'] = df_features['label'].map(encode_target_bin)
     coverage_cols = list(COVERAGE_COLS)
     feature_cols = compute_feature_columns(df_features, exclude_coverage=True)
 
@@ -1249,8 +1329,8 @@ def main():
     df_train_all = df_features[df_features['target_id'].isin(train_stars_set)].copy()
     df_ctrl_all = df_features[df_features['target_id'].isin(ctrl_stars_set)].copy()
 
-    df_tr_m_matched = df_train_all[(df_train_all['target_id'].isin(set(final_tr_m))) & (df_train_all['match_status'] == 'MATCHED')].copy() if 'match_status' in df_train_all else df_train_all[df_train_all['target_id'].isin(set(final_tr_m))].copy()
-    df_ctrl_m_matched = df_ctrl_all[(df_ctrl_all['target_id'].isin(set(final_ctrl_m))) & (df_ctrl_all['match_status'] == 'MATCHED')].copy() if 'match_status' in df_ctrl_all else df_ctrl_all[df_ctrl_all['target_id'].isin(set(final_ctrl_m))].copy()
+    df_tr_m_matched = df_train_all[(df_train_all['target_id'].isin(set(final_tr_m))) & (df_train_all['match_status'] == 'MATCHED') & (df_train_all['target_bin'].isin([0, 1]))].copy() if 'match_status' in df_train_all else df_train_all[(df_train_all['target_id'].isin(set(final_tr_m))) & (df_train_all['target_bin'].isin([0, 1]))].copy()
+    df_ctrl_m_matched = df_ctrl_all[(df_ctrl_all['target_id'].isin(set(final_ctrl_m))) & (df_ctrl_all['match_status'] == 'MATCHED') & (df_ctrl_all['target_bin'].isin([0, 1]))].copy() if 'match_status' in df_ctrl_all else df_ctrl_all[(df_ctrl_all['target_id'].isin(set(final_ctrl_m))) & (df_ctrl_all['target_bin'].isin([0, 1]))].copy()
 
     emit(f"\nЧисло размеченных сигналов для обучения:")
     emit(f"  Обучающая часть (a): {len(df_tr_m_matched)} сигналов")
@@ -1291,7 +1371,7 @@ def main():
             df_noise_ctrl = df_inverted[df_inverted['target_id'].astype(str).isin(ctrl_star_ids)].copy()
             p_real_inv_ctrl = predict_p_real(nz_model, df_noise_ctrl)
             unm_mask = ctrl_pred['target_id'].isin(set(final_ctrl_u))
-            m_mask = ctrl_pred['target_id'].isin(set(final_ctrl_m)) & (ctrl_pred['target_id'] != showcase_id) & (ctrl_pred['match_status'] == 'MATCHED')
+            m_mask = ctrl_pred['target_id'].isin(set(final_ctrl_m)) & (ctrl_pred['target_id'] != showcase_id) & (ctrl_pred['match_status'] == 'MATCHED') & ctrl_pred['target_bin'].isin([0, 1])
             noise_gate.update({
                 'ran': True, 'model': nz_model, 'n_gated': n_gated,
                 'dist': p_real_distribution([
@@ -1310,7 +1390,7 @@ def main():
     can_eval_a = (model_a is not None)
     can_eval_b = (model_b is not None)
 
-    ctrl_m_eval = ctrl_pred[(ctrl_pred['target_id'].isin(set(final_ctrl_m))) & (ctrl_pred['target_id'] != showcase_id) & (ctrl_pred['match_status'] == 'MATCHED')].copy()
+    ctrl_m_eval = ctrl_pred[(ctrl_pred['target_id'].isin(set(final_ctrl_m))) & (ctrl_pred['target_id'] != showcase_id) & (ctrl_pred['match_status'] == 'MATCHED') & ctrl_pred['target_bin'].isin([0, 1])].copy()
     y_ctrl_true = ctrl_m_eval['target_bin'].values
     y_ctrl_prob = ctrl_m_eval['p_mean'].values
 
@@ -1440,7 +1520,7 @@ def main():
         ablation_table = pd.DataFrame()
         shap_imp = None
 
-    tr_m_eval = train_pred[(train_pred['target_id'].isin(set(final_tr_m))) & (train_pred['match_status'] == 'MATCHED')].copy()
+    tr_m_eval = train_pred[(train_pred['target_id'].isin(set(final_tr_m))) & (train_pred['match_status'] == 'MATCHED') & train_pred['target_bin'].isin([0, 1])].copy()
     y_tr_true = tr_m_eval['target_bin'].values
     y_tr_prob = tr_m_eval['p_mean'].values
 
@@ -1468,6 +1548,11 @@ def main():
     koi_summary = summarize_koi_recovery(koi_recovery)
     koi_recovery_csv_out = os.path.join(out_dir, f"koi_recovery{out_suffix}.csv")
     koi_recovery.to_csv(koi_recovery_csv_out, index=False, encoding='utf-8')
+
+    ctrl_pred['star_type'] = ctrl_pred['target_id'].apply(lambda x: 'MARKED' if str(x) in set(final_ctrl_m) else 'UNMARKED')
+    ctrl_pred['is_artifact'] = (ctrl_pred['match_status'] == 'UNMATCHED') & ((ctrl_pred['bls_period_d'] >= 90.0) | (ctrl_pred['bls_depth_snr'] > 100.0))
+    ctrl_pred['possible_artifact'] = ctrl_pred['is_artifact'].apply(lambda x: 'ДА' if x else 'НЕТ')
+    ctrl_pred['is_kepler_eb'] = ctrl_pred['target_id'].apply(lambda x: 'ДА' if is_eclipsing_binary(x, eb_stars_set) else 'НЕТ')
 
     ctrl_unmarked_signals = ctrl_pred[ctrl_pred['target_id'].isin(set(final_ctrl_u))].copy()
     n_unm_stars = len(final_ctrl_u)
@@ -1527,11 +1612,6 @@ def main():
         cand_share_unm = 0.0
         review_rate_unm = 0.0
         top5_candidates = pd.DataFrame()
-
-    ctrl_pred['star_type'] = ctrl_pred['target_id'].apply(lambda x: 'MARKED' if str(x) in set(final_ctrl_m) else 'UNMARKED')
-    ctrl_pred['is_artifact'] = (ctrl_pred['match_status'] == 'UNMATCHED') & ((ctrl_pred['bls_period_d'] >= 90.0) | (ctrl_pred['bls_depth_snr'] > 100.0))
-    ctrl_pred['possible_artifact'] = ctrl_pred['is_artifact'].apply(lambda x: 'ДА' if x else 'НЕТ')
-    ctrl_pred['is_kepler_eb'] = ctrl_pred['target_id'].apply(lambda x: 'ДА' if is_eclipsing_binary(x, eb_stars_set) else 'НЕТ')
 
     out_table_cols = ['target_id', 'star_type', 'signal_id', 'bls_period_d', 'bls_depth_ppm', 'label', 'p_mean', 'p_std', 'p_real', 'decision_before_noise_gate', 'decision', 'possible_artifact', 'is_kepler_eb', 'shap_top3']
     control_table = ctrl_pred[[c for c in out_table_cols if c in ctrl_pred]].copy()
@@ -1594,7 +1674,8 @@ def main():
     n_art_ctrl_u = int(np.sum((df_features['target_id'].isin(set(final_ctrl_u))) & df_features['is_artifact']))
     n_unm_ctrl_u = int(np.sum((df_features['target_id'].isin(set(final_ctrl_u))) & (df_features['match_status'] == 'UNMATCHED')))
 
-    df_matched_all = df_features[df_features['match_status'] == 'MATCHED']
+    df_matched_all = df_features[(df_features['match_status'] == 'MATCHED') & df_features['target_bin'].isin([0, 1])]
+    n_matched_cand = int(np.sum((df_features['match_status'] == 'MATCHED') & ~df_features['target_bin'].isin([0, 1])))
     n_matched_total = len(df_matched_all)
     n_matched_c1 = int(np.sum(df_matched_all['target_bin'] == 1))
     n_matched_c0 = int(np.sum(df_matched_all['target_bin'] == 0))
@@ -1616,8 +1697,8 @@ def main():
     n_failed_stars = len(failed_stars)
     emit("\n" + "="*50, show=False)
     emit("СВОДКА РАЗМЕЧЕННЫХ СИГНАЛОВ И КАЧЕСТВА ДАННЫХ:", show=False)
-    emit(f"  Всего размеченных сигналов (MATCHED): {n_matched_total}", show=False)
-    emit(f"    - Класс 1 (CONFIRMED/CANDIDATE): {n_matched_c1}", show=False)
+    emit(f"  Всего размеченных сигналов (MATCHED, без KOI-CANDIDATE): {n_matched_total} (исключено KOI-CANDIDATE: {n_matched_cand})", show=False)
+    emit(f"    - Класс 1 (CONFIRMED): {n_matched_c1}", show=False)
     emit(f"    - Класс 0 (FALSE_POSITIVE): {n_matched_c0}", show=False)
     emit(f"  Размеченных сигналов по половинам:", show=False)
     emit(f"    - Обучающая половина: {n_matched_tr} (класс 1: {n_tr_c1}, класс 0: {n_tr_c0})", show=False)
@@ -1810,8 +1891,8 @@ def main():
             f.write("В данном запуске на всех успешно обработанных звёздах обнаружен как минимум один периодический сигнал.\n\n")
 
         f.write(f"{h2}2.2. Сводка по размеченным сигналам и качеству выборки\n")
-        f.write(f"* **Всего размеченных сигналов (MATCHED):** **{n_matched_total}**\n")
-        f.write(f"  * Класс 1 (CONFIRMED / CANDIDATE): **{n_matched_c1}**\n")
+        f.write(f"* **Всего размеченных сигналов для обучения и оценки (MATCHED, без KOI-CANDIDATE):** **{n_matched_total}** (исключено KOI-CANDIDATE: **{n_matched_cand}**)\n")
+        f.write(f"  * Класс 1 (CONFIRMED): **{n_matched_c1}**\n")
         f.write(f"  * Класс 0 (FALSE_POSITIVE): **{n_matched_c0}**\n")
         f.write(f"* **Разбиение по половинам выборки:**\n")
         f.write(f"  * Обучающая половина: **{n_matched_tr}** (класс 1: {n_tr_c1}, класс 0: {n_tr_c0})\n")
@@ -1904,14 +1985,14 @@ def main():
         else:
             c1_cnt = int(np.sum(df_tr_m_matched['target_bin'] == 1)) if len(df_tr_m_matched) > 0 else 0
             c0_cnt = int(np.sum(df_tr_m_matched['target_bin'] == 0)) if len(df_tr_m_matched) > 0 else 0
-            classes_desc_str = f"класс 1 (CONFIRMED/CANDIDATE): {c1_cnt}, класс 0 (FALSE_POSITIVE): {c0_cnt}"
+            classes_desc_str = f"класс 1 (CONFIRMED): {c1_cnt}, класс 0 (FALSE_POSITIVE): {c0_cnt}"
             f.write(f"> [!WARNING]\n")
             f.write(f"> **Обучение невозможно:** в обучающей части классы: {classes_desc_str}, всего сигналов: {len(df_tr_m_matched)}.\n")
             f.write(f"> Для корректного обучения модели машинного обучения требуется как минимум 2 класса и не менее 5 размеченных сигналов каждого класса.\n")
             f.write(f"> На текущей малой выборке обучение остановлено на этапе оценки. Выдача модельных вердиктов и расчёт нулевых метрик пропущены во избежание генерации некорректных показателей.\n\n")
             f.write(f"{h3}Сводка по классам в обучающей части (Направление А):\n\n")
             class_summary_rows = [
-                {'Класс (target_bin)': '1 (CONFIRMED / CANDIDATE)', 'Число сигналов': c1_cnt, 'Минимальный порог': '>= 5', 'Статус': 'Достаточно' if c1_cnt >= 5 else 'Недостаточно (< 5)'},
+                {'Класс (target_bin)': '1 (CONFIRMED)', 'Число сигналов': c1_cnt, 'Минимальный порог': '>= 5', 'Статус': 'Достаточно' if c1_cnt >= 5 else 'Недостаточно (< 5)'},
                 {'Класс (target_bin)': '0 (FALSE_POSITIVE)', 'Число сигналов': c0_cnt, 'Минимальный порог': '>= 5', 'Статус': 'Достаточно' if c0_cnt >= 5 else 'Недостаточно (< 5)'}
             ]
             f.write(df_to_markdown(pd.DataFrame(class_summary_rows)) + "\n\n")
