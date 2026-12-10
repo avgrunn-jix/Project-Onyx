@@ -46,7 +46,7 @@ def rel(path, repo):
     return str(Path(path).resolve().relative_to(Path(repo).resolve())).replace('\\', '/')
 
 
-def guard(out_dir, repo_root, split_dir=None, run_dir=None):
+def guard(out_dir, repo_root, split_dir=None, run_dir=None, features_dir=None):
     out_dir = Path(out_dir)
     dec = out_dir / cm.DECISION_FILE
     fr = out_dir / cm.FROZEN_FILE
@@ -82,7 +82,7 @@ def guard(out_dir, repo_root, split_dir=None, run_dir=None):
             problems.append(f"нет файла модели {v['model_file']}")
         elif not ec.hash_matches(path, v['model_sha256']):
             problems.append(f"sha256 модели {v['model_file']} не совпадает с записанным")
-    problems += frozen_input_problems(frozen, out_dir, split_dir, run_dir)
+    problems += frozen_input_problems(frozen, out_dir, split_dir, run_dir, features_dir)
     if problems:
         raise GuardError('; '.join(problems))
     return frozen, commits[0]
@@ -98,11 +98,11 @@ def check_hash(problems, path, recorded, what):
         problems.append(f"sha256 {what} не совпадает с записанным")
 
 
-def frozen_input_problems(frozen, out_dir, split_dir=None, run_dir=None):
+def frozen_input_problems(frozen, out_dir, split_dir=None, run_dir=None, features_dir=None):
     problems = []
     data = frozen.get('data', {})
     if run_dir is not None:
-        check_hash(problems, ec.features_dir(run_dir) / 'features_demo.csv', data.get('features_sha256'), 'features_demo.csv')
+        check_hash(problems, ec.features_dir(run_dir, features_dir) / 'features_demo.csv', data.get('features_sha256'), 'features_demo.csv')
     if split_dir is not None:
         split_dir = Path(split_dir)
         check_hash(problems, split_dir / ec.SPLIT_STARS_FILE, data.get('e1_split_stars_sha256'), ec.SPLIT_STARS_FILE)
@@ -351,6 +351,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description='E3/E4: the single evaluation on the test part, after the frozen decision is committed')
     ap.add_argument('--run-dir', default=str(ec.RUN_DIR))
     ap.add_argument('--split-dir', default=str(ec.OUT_DIR))
+    ec.add_features_dir_arg(ap)
     ap.add_argument('--out-dir', default=str(cm.E3_OUT_DIR))
     ap.add_argument('--repo-root', default=str(ec.ROOT))
     ap.add_argument('--n-boot', type=int, default=cm.N_BOOT)
@@ -359,7 +360,7 @@ def main(argv=None):
     warnings.filterwarnings('ignore')
     out = Path(args.out_dir)
     try:
-        frozen, decision_commit = guard(out, args.repo_root, args.split_dir, args.run_dir)
+        frozen, decision_commit = guard(out, args.repo_root, args.split_dir, args.run_dir, args.features_dir)
     except GuardError as exc:
         raise SystemExit('e34_test.py отказывается работать: ' + str(exc))
     marker = out / RUN_MARKER
@@ -368,7 +369,7 @@ def main(argv=None):
     label = RERUN_LABEL if args.rerun_after_test_viewed else ''
     tag = f" ({label})" if label else ''
     split = Path(args.split_dir)
-    feat_path = ec.features_dir(args.run_dir) / 'features_demo.csv'
+    feat_path = ec.features_dir(args.run_dir, args.features_dir) / 'features_demo.csv'
     if not ec.hash_matches(feat_path, frozen['data']['features_sha256']):
         raise SystemExit('e34_test.py отказывается работать: файл признаков отличается от замороженного')
     features = ec.read_features(feat_path)
