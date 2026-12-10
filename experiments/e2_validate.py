@@ -29,9 +29,9 @@ def fit_full_train(family, params, df_tr, cols):
     return model
 
 
-def validation_table(out, run, best_params, chosen, n_boot):
-    df_tr, cols = e2.load_labeled_part(out, run, ec.PART_TRAIN)
-    df_va, _ = e2.load_labeled_part(out, run, ec.PART_VAL)
+def validation_table(out, run, best_params, chosen, n_boot, features_dir=None):
+    df_tr, cols = e2.load_labeled_part(out, run, ec.PART_TRAIN, features_dir)
+    df_va, _ = e2.load_labeled_part(out, run, ec.PART_VAL, features_dir)
     yv = df_va['y'].values.astype(int)
     gv = df_va['target_id'].astype(str).values
     preds = {}
@@ -83,10 +83,10 @@ def bin_stats(sub):
             'ROC-AUC': ec.fmt_num(ec.roc_auc(y, p), 3) if ok else 'не оценивается', 'Точность': ec.fmt_num(ec.accuracy(y, p), 3) if ok else 'не оценивается'}
 
 
-def bins_md(out, run, chosen):
+def bins_md(out, run, chosen, features_dir=None):
     oof = pd.read_csv(Path(out) / 'e2_oof_predictions.csv', dtype={'target_id': str, 'signal_id': str})
     oof = oof[oof['model'] == chosen]
-    df_tr, _ = e2.load_labeled_part(out, run, ec.PART_TRAIN)
+    df_tr, _ = e2.load_labeled_part(out, run, ec.PART_TRAIN, features_dir)
     d = df_tr[['signal_id', 'bls_period_d', 'bls_depth_ppm']].merge(oof[['signal_id', 'y', 'p_avg']], on='signal_id', how='inner')
     if len(d) != len(df_tr):
         raise SystemExit('OOF predictions do not cover the training part')
@@ -124,8 +124,8 @@ def star_parts(out):
     return part, dict(zip(stars['target_id'], stars['роль']))
 
 
-def candidates(out, run, model, cols, chosen):
-    f = ec.read_features(ec.features_dir(run) / 'features_demo.csv')
+def candidates(out, run, model, cols, chosen, features_dir=None):
+    f = ec.read_features(ec.features_dir(run, features_dir) / 'features_demo.csv')
     cand = f[ec.candidate_mask(f)].copy()
     p, s = model.predict_all(cand[cols].values.astype(float))
     part, role = star_parts(out)
@@ -153,6 +153,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description='E2 steps 3-5: validation check, exploratory bins, CANDIDATE scores')
     ap.add_argument('--run-dir', default=str(ec.RUN_DIR))
     ap.add_argument('--out-dir', default=str(ec.OUT_DIR))
+    ec.add_features_dir_arg(ap)
     ap.add_argument('--n-boot', type=int, default=e2.N_BOOT)
     args = ap.parse_args(argv)
     warnings.filterwarnings('ignore')
@@ -160,12 +161,12 @@ def main(argv=None):
     summary = json.loads((out / 'e2_summary.json').read_text(encoding='utf-8'))
     chosen = summary['chosen']
     best = json.loads((out / 'e2_best_params.json').read_text(encoding='utf-8'))['params']
-    text, point, draws, models, cols, val_leader, ci = validation_table(out, args.run_dir, best, chosen, args.n_boot)
+    text, point, draws, models, cols, val_leader, ci = validation_table(out, args.run_dir, best, chosen, args.n_boot, args.features_dir)
     ec.write_text(out / 'table2b.md', text)
     ec.write_json(out / 'e2_validation.json', {'chosen': chosen, 'val_leader_risk70': val_leader, 'chosen_minus_leader_risk70_ci': list(ci), 'point': point,
                                                 'ci': {f: {k: ec.percentile_ci(v) for k, v in d.items()} for f, d in draws.items()}})
-    ec.write_text(out / 'e2_bins.md', bins_md(out, args.run_dir, chosen))
-    ctext, _ = candidates(out, args.run_dir, models[chosen], cols, chosen)
+    ec.write_text(out / 'e2_bins.md', bins_md(out, args.run_dir, chosen, args.features_dir))
+    ctext, _ = candidates(out, args.run_dir, models[chosen], cols, chosen, args.features_dir)
     ec.write_text(out / 'candidate_summary.md', ctext)
     print('chosen', chosen, 'validation leader', val_leader, 'ci', ci)
 

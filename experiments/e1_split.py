@@ -1,6 +1,7 @@
 import argparse
 import datetime
 import hashlib
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -16,6 +17,7 @@ import exp_common as ec
 FRACTIONS = (0.50, 0.15, 0.15, 0.20)
 TEST_IDS_FILE = 'split_test_ids.csv'
 CALIB_IDS_FILE = 'split_calib_ids.csv'
+MANIFEST_FILE = 'extraction_manifest.json'
 EXPECTED_RUN_COMMIT = 'b1f1130fceb9dc252a55c760a286e71cc52606cc'
 EXPECTED = {
     'features_rows': 3219, 'features_cols': 56, 'features_size': 2626241,
@@ -48,13 +50,75 @@ PURPOSE = {
 }
 
 
-def input_path(run_dir, name, in_subdir):
-    return (ec.features_dir(run_dir) if in_subdir else Path(run_dir)) / name
+def input_path(run_dir, name, in_subdir, features_dir=None):
+    return (ec.features_dir(run_dir, features_dir) if in_subdir else Path(run_dir)) / name
 
 
-def check_identity(run_dir):
-    fd = ec.features_dir(run_dir)
+def find_manifest(run_dir, fd):
+    for base in (Path(fd), Path(run_dir)):
+        p = base / MANIFEST_FILE
+        if p.exists():
+            return p
+    return None
+
+
+def read_run_commit(run_dir, fd=None):
+    bases = [Path(run_dir)] + ([Path(fd)] if fd is not None else [])
+    for base in bases:
+        p = base / 'run_commit.txt'
+        if p.exists():
+            return p.read_text(encoding='utf-8').strip()
+    return ''
+
+
+def check_identity(run_dir, features_dir=None, expected_commit=None):
+    fd = ec.features_dir(run_dir, features_dir)
     f = ec.read_features(fd / 'features_demo.csv')
+    mpath = find_manifest(run_dir, fd)
+    if mpath is None:
+        problems = legacy_identity_problems(run_dir, fd, f, expected_commit or EXPECTED_RUN_COMMIT)
+    else:
+        manifest = json.loads(mpath.read_text(encoding='utf-8'))
+        problems = manifest_identity_problems(run_dir, fd, f, manifest, expected_commit)
+    if problems:
+        raise SystemExit('Run identity check failed: ' + '; '.join(problems))
+
+
+def commit_problems(run_dir, fd, manifest_commit, expected_commit):
+    found = [c for c in (read_run_commit(run_dir, fd), str(manifest_commit or '')) if c]
+    target = expected_commit or (found[0] if found else '')
+    if any(c != target for c in found):
+        return ['run commit']
+    if expected_commit and not found:
+        return ['run commit is not recorded in run_commit.txt or the manifest']
+    return []
+
+
+def manifest_identity_problems(run_dir, fd, f, manifest, expected_commit):
+    counts = manifest.get('counts', {})
+    problems = []
+    if len(f) != counts.get('n_signals'):
+        problems.append(f"features_demo.csv rows {len(f)}")
+    if sorted(f['pipeline_version'].astype(str).unique()) != [str(manifest.get('pipeline_version'))]:
+        problems.append('pipeline_version')
+    ms = f['match_status'].value_counts().to_dict()
+    for status, key in (('MATCHED', 'n_matched'), ('HARMONIC', 'n_harmonic'), ('UNMATCHED', 'n_unmatched')):
+        if ms.get(status, 0) != counts.get(key):
+            problems.append(f"match_status {status} count")
+    if len(pd.read_csv(fd / 'diagnostics_stars.csv', usecols=[0])) != counts.get('n_planned'):
+        problems.append('diagnostics_stars.csv rows')
+    if len(pd.read_csv(fd / 'features_demo_failed.csv', usecols=[0])) != counts.get('n_failed'):
+        problems.append('features_demo_failed.csv rows')
+    for name, digest in sorted(manifest.get('artifacts_sha256', {}).items()):
+        path = fd / name
+        if not path.exists():
+            problems.append(f"{name} is missing")
+        elif not ec.hash_matches(path, digest):
+            problems.append(f"{name} sha256")
+    return problems + commit_problems(run_dir, fd, manifest.get('git_commit'), expected_commit)
+
+
+def legacy_identity_problems(run_dir, fd, f, expected_commit):
     problems = []
     if f.shape != (EXPECTED['features_rows'], EXPECTED['features_cols']):
         problems.append(f"features_demo.csv shape {f.shape}")
@@ -70,11 +134,9 @@ def check_identity(run_dir):
         problems.append('features_demo_inverted.csv rows')
     if len(pd.read_csv(fd / 'diagnostics_stars.csv', usecols=[0])) != EXPECTED['diag_rows']:
         problems.append('diagnostics_stars.csv rows')
-    commit = (Path(run_dir) / 'run_commit.txt').read_text(encoding='utf-8').strip()
-    if commit != EXPECTED_RUN_COMMIT:
+    if read_run_commit(run_dir, fd) != expected_commit:
         problems.append('run_commit.txt')
-    if problems:
-        raise SystemExit('Run identity check failed: ' + '; '.join(problems))
+    return problems
 
 
 def allocate_counts(n, fractions):
@@ -374,10 +436,10 @@ def rel_path(path):
         return str(path).replace(chr(92), '/')
 
 
-def provenance(run_dir, seed, fractions, flow, out_dir, clusters=None, stars=None):
+def provenance(run_dir, seed, fractions, flow, out_dir, clusters=None, stars=None, features_dir=None):
     files = {}
     for name, sub in INPUT_FILES:
-        p = input_path(run_dir, name, sub)
+        p = input_path(run_dir, name, sub, features_dir)
         files[rel_path(p)] = {'sha256': ec.sha256_file_norm(p), 'lines': ec.count_lines(p), 'bytes': p.stat().st_size}
     labels = ec.ROOT / 'data' / 'labels' / 'kepler_labels.csv'
     ldf = pd.read_csv(labels)
@@ -385,12 +447,12 @@ def provenance(run_dir, seed, fractions, flow, out_dir, clusters=None, stars=Non
     split_files = {}
     for name in [ec.SPLIT_STARS_FILE, TEST_IDS_FILE, CALIB_IDS_FILE, 'e1_signal_registry.csv', ec.FEATURE_LIST_FILE]:
         split_files[name] = ec.sha256_file_norm(Path(out_dir) / name)
-    f = ec.read_features(ec.features_dir(run_dir) / 'features_demo.csv')
+    f = ec.read_features(ec.features_dir(run_dir, features_dir) / 'features_demo.csv')
     return {
         'created_utc': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
         'seed': seed, 'fractions': dict(zip(ec.PARTS, fractions)),
         'run_dir': rel_path(run_dir),
-        'run_commit': (Path(run_dir) / 'run_commit.txt').read_text(encoding='utf-8').strip(),
+        'run_commit': read_run_commit(run_dir, ec.features_dir(run_dir, features_dir)),
         'repo_commit': git_out(['rev-parse', 'HEAD']), 'repo_branch': git_out(['rev-parse', '--abbrev-ref', 'HEAD']),
         'pipeline_version': sorted(f['pipeline_version'].astype(str).unique()),
         'input_files': files,
@@ -417,22 +479,22 @@ def cluster_records(clusters, stars=None):
             'n_clusters': len(recs), 'n_stars': int(sum(len(r['stars']) for r in recs)), 'clusters': recs}
 
 
-def load_diag(run_dir):
-    d = pd.read_csv(ec.features_dir(run_dir) / 'diagnostics_stars.csv', dtype={'target_id': str})
+def load_diag(run_dir, features_dir=None):
+    d = pd.read_csv(ec.features_dir(run_dir, features_dir) / 'diagnostics_stars.csv', dtype={'target_id': str})
     kind_col = 'тип' if 'тип' in d.columns else 'star_type'
     kinds = d[kind_col].astype(str)
     d['star_kind'] = np.where(kinds.str.startswith('Отмеченная') | (kinds == 'MARKED'), 'MARKED', 'UNMARKED')
     return d
 
 
-def run(run_dir, out_dir, seed=ec.SEED, fractions=FRACTIONS, identity_check=True):
+def run(run_dir, out_dir, seed=ec.SEED, fractions=FRACTIONS, identity_check=True, features_dir=None, expected_commit=None):
     run_dir, out_dir = Path(run_dir), Path(out_dir)
     if identity_check:
-        check_identity(run_dir)
+        check_identity(run_dir, features_dir, expected_commit)
     out_dir.mkdir(parents=True, exist_ok=True)
-    fd = ec.features_dir(run_dir)
+    fd = ec.features_dir(run_dir, features_dir)
     features = ec.read_features(fd / 'features_demo.csv')
-    diag = load_diag(run_dir)
+    diag = load_diag(run_dir, features_dir)
     failed = pd.read_csv(fd / 'features_demo_failed.csv', dtype={'target_id': str})
     clusters = ephemeris_clusters(features)
     stars = build_star_table(features, diag, set(failed['target_id']), seed, fractions, clusters=clusters)
@@ -452,7 +514,7 @@ def run(run_dir, out_dir, seed=ec.SEED, fractions=FRACTIONS, identity_check=True
     write_csv(bal, out_dir / 'e1_balance.csv')
     ec.write_text(out_dir / 'e1_balance.md', balance_md(bal, lab))
     ec.write_text(out_dir / 'table1.md', table1_md(lab, stars))
-    prov = provenance(run_dir, seed, list(fractions), flow, out_dir, clusters, stars)
+    prov = provenance(run_dir, seed, list(fractions), flow, out_dir, clusters, stars, features_dir)
     ec.write_json(out_dir / 'e1_provenance.json', prov)
     return stars, registry, lab
 
@@ -468,11 +530,13 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description='E1: data audit and star-level split of the 2000-star run')
     ap.add_argument('--run-dir', default=str(ec.RUN_DIR))
     ap.add_argument('--out-dir', default=str(ec.OUT_DIR))
+    ec.add_features_dir_arg(ap)
     ap.add_argument('--seed', type=int, default=ec.SEED)
     ap.add_argument('--fractions', type=parse_fractions, default=FRACTIONS)
     ap.add_argument('--no-identity-check', action='store_true')
+    ap.add_argument('--expected-commit', default=None, help='commit the run must come from; default is the commit recorded in the run itself')
     args = ap.parse_args(argv)
-    stars, registry, lab = run(args.run_dir, args.out_dir, args.seed, args.fractions, identity_check=not args.no_identity_check)
+    stars, registry, lab = run(args.run_dir, args.out_dir, args.seed, args.fractions, identity_check=not args.no_identity_check, features_dir=args.features_dir, expected_commit=args.expected_commit)
     for part in ec.PARTS:
         s = lab[lab['part'] == part]
         print(f"{part}: stars={s['target_id'].nunique()} signals={len(s)} pos={int(s['y'].sum())} neg={int((1 - s['y']).sum())}")
