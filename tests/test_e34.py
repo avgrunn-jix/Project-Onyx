@@ -131,12 +131,30 @@ def test_star_bootstrap_takes_whole_star():
             assert members <= set(idx)
 
 
+XGB_SMALL = {'n_estimators': 10, 'max_depth': 2, 'learning_rate': 0.3}
+LGBM_SMALL = {'n_estimators': 10, 'num_leaves': 4, 'min_child_samples': 5}
+
+
+def bag_data(seed=0, n_stars=40):
+    rng = np.random.RandomState(seed)
+    groups = np.repeat([f"s{i}" for i in range(n_stars)], 2)
+    X = rng.normal(size=(2 * n_stars, 3))
+    X[::7, 1] = np.nan
+    y = (np.nan_to_num(X[:, 0]) + 0.3 * rng.normal(size=2 * n_stars) > 0).astype(int)
+    return X, y, groups
+
+
+def test_selected_family_constants():
+    assert cm.SELECTED_FAMILY == 'xgb'
+    assert cm.SELECTED_FAMILY_NAME == 'XGBoost'
+    assert cm.SELECTED_FAMILY in cm.BAGGED_FAMILIES
+    with pytest.raises(ValueError):
+        cm.BaggedModel('svm', {}, seed=42, n_models=2)
+
+
 def test_bagging_uses_whole_stars_of_fit_set_only():
-    rng = np.random.RandomState(0)
-    groups = np.repeat([f"s{i}" for i in range(40)], 2)
-    X = rng.normal(size=(80, 3))
-    y = (X[:, 0] + 0.3 * rng.normal(size=80) > 0).astype(int)
-    model = cm.BaggedLGBM({'n_estimators': 10, 'num_leaves': 4, 'min_child_samples': 5}, seed=42, n_models=5).fit(X, y, groups)
+    X, y, groups = bag_data()
+    model = cm.BaggedModel(cm.SELECTED_FAMILY, XGB_SMALL, seed=42, n_models=5).fit(X, y, groups)
     for idx, stars, _ in model.bags(y, groups):
         assert set(groups[idx]) == set(stars)
         assert set(groups[idx]) <= set(groups)
@@ -144,8 +162,124 @@ def test_bagging_uses_whole_stars_of_fit_set_only():
         assert all(c % 2 == 0 for c in counts)
     p, s = model.predict_all(X)
     assert p.shape == s.shape == (80,)
-    again = cm.BaggedLGBM({'n_estimators': 10, 'num_leaves': 4, 'min_child_samples': 5}, seed=42, n_models=5).fit(X, y, groups)
+    again = cm.BaggedModel(cm.SELECTED_FAMILY, XGB_SMALL, seed=42, n_models=5).fit(X, y, groups)
     assert np.array_equal(again.predict_all(X)[0], p)
+
+
+def test_bagged_model_reproducible_with_same_seed():
+    X, y, groups = bag_data(1)
+    a = cm.BaggedModel('xgb', XGB_SMALL, seed=42, n_models=6).fit(X, y, groups)
+    b = cm.BaggedModel('xgb', XGB_SMALL, seed=42, n_models=6).fit(X, y, groups)
+    pa, sa = a.predict_all(X)
+    pb, sb = b.predict_all(X)
+    assert np.array_equal(pa, pb) and np.array_equal(sa, sb)
+    assert a.bag_stars == b.bag_stars
+    assert [m.random_state for m in a.models] == [m.random_state for m in b.models]
+    assert np.array_equal(a.predict_members(X), b.predict_members(X))
+    c = cm.BaggedModel('xgb', XGB_SMALL, seed=43, n_models=6).fit(X, y, groups)
+    assert c.bag_stars != a.bag_stars
+
+
+def test_bagged_model_bootstraps_same_stars_for_any_family():
+    X, y, groups = bag_data(2)
+    xgb = cm.BaggedModel('xgb', XGB_SMALL, seed=42, n_models=5).fit(X, y, groups)
+    lgbm = cm.BaggedModel('lgbm', LGBM_SMALL, seed=42, n_models=5).fit(X, y, groups)
+    assert xgb.bag_stars == lgbm.bag_stars
+    assert [m.random_state for m in xgb.models] == [m.random_state for m in lgbm.models]
+    bags = xgb.bags(y, groups)
+    assert [sorted(set(str(s) for s in st)) for _, st, _ in bags] == xgb.bag_stars
+    for idx, stars, _ in bags:
+        assert len(np.unique(y[idx])) == 2
+        picked = pd.Series(groups[idx]).value_counts()
+        mult = pd.Series(stars).value_counts()
+        for star, cnt in picked.items():
+            assert cnt == 2 * mult[star]
+
+
+def test_bagged_model_has_no_stars_outside_fit_part():
+    X, y, groups = bag_data(3, n_stars=60)
+    fit = np.isin(groups, [f"s{i}" for i in range(40)])
+    model = cm.BaggedModel('xgb', XGB_SMALL, seed=42, n_models=8).fit(X[fit], y[fit], groups[fit])
+    used = set(s for b in model.bag_stars for s in b)
+    assert used <= set(groups[fit])
+    assert not used & set(groups[~fit])
+    assert len(model.models) == 8
+
+
+def test_bagged_model_builds_members_like_e2():
+    import e2_compare as e2
+    X, y, groups = bag_data(4)
+    model = cm.BaggedModel('xgb', XGB_SMALL, seed=42, n_models=3).fit(X, y, groups)
+    for m in model.models:
+        ref = e2.build_estimator('xgb', XGB_SMALL, m.random_state).named_steps['m']
+        assert type(m) is type(ref)
+        assert m.get_params() == ref.get_params()
+        assert m.get_params()['n_jobs'] == 1
+    assert model.imputer.strategy == 'median'
+
+
+def test_tree_shap_shape_for_bagged_families():
+    import e34_freeze
+    X, y, groups = bag_data(5)
+    for fam, params in [('xgb', XGB_SMALL), ('lgbm', LGBM_SMALL)]:
+        model = cm.BaggedModel(fam, params, seed=42, n_models=3).fit(X, y, groups)
+        sv = e34_freeze.tree_shap(model, X)
+        assert sv.ndim == 2
+        assert sv.shape == (3 * len(X), X.shape[1])
+        assert np.all(np.isfinite(sv))
+
+
+def test_bagged_lgbm_wrapper_and_old_pickles():
+    import pickle
+    X, y, groups = bag_data(6)
+    old = cm.BaggedLGBM(LGBM_SMALL, seed=42, n_models=3).fit(X, y, groups)
+    new = cm.BaggedModel('lgbm', LGBM_SMALL, seed=42, n_models=3).fit(X, y, groups)
+    assert isinstance(old, cm.BaggedModel) and old.family == 'lgbm'
+    assert np.array_equal(old.predict_all(X)[0], new.predict_all(X)[0])
+    del old.__dict__['family']
+    old.__dict__['n_jobs'] = 1
+    back = pickle.loads(pickle.dumps(old))
+    assert back.family == 'lgbm'
+    assert np.array_equal(back.predict_all(X)[0], new.predict_all(X)[0])
+
+
+def test_e2_family_guard_stops_on_mismatch(tmp_path):
+    import e34_freeze
+    (tmp_path / cm.E2_SUMMARY_FILE).write_text(json.dumps({'chosen': 'lgbm', 'leader': 'mlp'}), encoding='utf-8')
+    with pytest.raises(SystemExit) as exc:
+        e34_freeze.e2_selected_family(tmp_path)
+    assert "'lgbm'" in str(exc.value) and "'xgb'" in str(exc.value) and 'SELECTED_FAMILY' in str(exc.value)
+    out = tmp_path / 'out'
+    for extra in ([], ['--declare-only']):
+        with pytest.raises(SystemExit) as exc:
+            e34_freeze.main(['--run-dir', str(tmp_path / 'none'), '--split-dir', str(tmp_path), '--out-dir', str(out)] + extra)
+        assert 'SELECTED_FAMILY' in str(exc.value)
+    assert not out.exists()
+    (tmp_path / cm.E2_SUMMARY_FILE).write_text(json.dumps({'chosen': cm.SELECTED_FAMILY}), encoding='utf-8')
+    assert e34_freeze.e2_selected_family(tmp_path) == cm.SELECTED_FAMILY
+
+
+def test_e2_family_guard_missing_summary(tmp_path):
+    import e34_freeze
+    with pytest.raises(SystemExit) as exc:
+        e34_freeze.e2_selected_family(tmp_path)
+    assert cm.E2_SUMMARY_FILE in str(exc.value)
+
+
+def test_e2_compare_writes_chosen_field():
+    src = (ROOT / 'experiments' / 'e2_compare.py').read_text(encoding='utf-8')
+    assert f"'{cm.E2_CHOICE_KEY}': chosen" in src
+    assert f"'{cm.E2_SUMMARY_FILE}'" in src
+
+
+def test_baseline_key_renamed():
+    import e34_freeze
+    import e34_test
+    assert e34_freeze.BASELINES == e34_test.BASELINE_ORDER
+    assert 'single_selected' in e34_freeze.BASELINES and 'lgbm_single' not in e34_freeze.BASELINES
+    assert set(e34_freeze.BASELINE_NAMES) == set(e34_freeze.BASELINES)
+    assert cm.SELECTED_FAMILY_NAME in e34_freeze.BASELINE_NAMES['single_selected']
+    assert 'xgb_ens' in e34_freeze.BASELINES
 
 
 def test_real_split_test_stars_not_in_fit_or_calib():
@@ -237,13 +371,15 @@ def build_ws(root):
     test = pd.DataFrame([{'target_id': t, 'роль': 'размеченная' if t in labeled_stars else 'неразмеченная'} for t in stars if parts[t] == 'тест'])
     cols = ec.model_feature_columns(df)
     (split / ec.FEATURE_LIST_FILE).write_text(json.dumps({'features': cols}), encoding='utf-8')
-    params = {'colsample_bytree': 0.75, 'learning_rate': 0.1, 'min_child_samples': 5, 'n_estimators': 50, 'num_leaves': 4, 'reg_lambda': 1.0, 'subsample': 0.85}
-    (split / 'e2_best_params.json').write_text(json.dumps({'params': {'lgbm': params}}), encoding='utf-8')
+    params = {'xgb': {'colsample_bytree': 0.75, 'learning_rate': 0.1, 'max_depth': 2, 'min_child_weight': 1, 'n_estimators': 50, 'reg_lambda': 1.0, 'subsample': 0.85},
+              'lgbm': {'colsample_bytree': 0.75, 'learning_rate': 0.1, 'min_child_samples': 5, 'n_estimators': 50, 'num_leaves': 4, 'reg_lambda': 1.0, 'subsample': 0.85}}
+    (split / 'e2_best_params.json').write_text(json.dumps({'params': params}), encoding='utf-8')
+    (split / cm.E2_SUMMARY_FILE).write_text(json.dumps({'leader': 'svm', 'tied_with_leader': ['xgb', 'lgbm', 'svm'], 'chosen': 'xgb'}), encoding='utf-8')
     tr_fp = lab[(lab['label'] == 'FALSE POSITIVE') & lab['target_id'].map(lambda t: parts[t] == ec.PART_TRAIN)]
     oof = []
     for sid in tr_fp['signal_id']:
-        for m in ['lgbm', 'xgb_ens']:
-            oof.append({'signal_id': sid, 'model': m, 'p_avg': 0.2})
+        for m, pv in [('xgb', 0.2), ('lgbm', 0.7), ('xgb_ens', 0.4)]:
+            oof.append({'signal_id': sid, 'model': m, 'p_avg': pv})
     pd.DataFrame(oof).to_csv(split / 'e2_oof_predictions.csv', index=False)
     return {'run': run_dir, 'split': split, 'test_ids': test, 'cols': cols}
 
@@ -299,7 +435,7 @@ def test_flow_freeze_without_test_file_and_outputs(e34_flow):
     out = e34_flow['out']
     fr = e34_flow['frozen']
     assert set(fr['variants']) == {f"A{i}" for i in range(8)}
-    assert fr['variants']['A0']['params'] == json.loads((e34_flow['ws']['split'] / 'e2_best_params.json').read_text())['params']['lgbm']
+    assert fr['variants']['A0']['params'] == json.loads((e34_flow['ws']['split'] / 'e2_best_params.json').read_text())['params']['xgb']
     for name in ['E34_test_report.md', 'table_e4.md', 'test_errors.csv', 'risk_coverage_test.png', 'reliability_test.png', 'e34_test_results.json', 'candidate_verdicts.md', 'candidate_verdicts.csv']:
         assert (out / name).exists(), name
     assert 'Цели (объявлены до расчёта)' in (out / cm.DECISION_FILE).read_text(encoding='utf-8')
@@ -378,3 +514,90 @@ def test_flow_frozen_has_s0_binding(e34_flow):
                 assert r['n_cut_by_s0'] == 0
     assert 'Влияние s₀' in (e34_flow['out'] / cm.DECISION_FILE).read_text(encoding='utf-8')
 
+
+def test_flow_system_is_bagged_selected_family(e34_flow):
+    import joblib
+    fr = e34_flow['frozen']
+    out = e34_flow['out']
+    assert fr['system']['family'] == cm.SELECTED_FAMILY == fr['system']['e2_chosen']
+    assert fr['system']['name'] == 'бэггинг XGBoost по звёздам'
+    assert fr['variants']['A0']['params_source'] == 'e2_best_params.json: params.xgb'
+    assert fr['data']['e2_summary_sha256']
+    ec.load_demo_module()
+    for k, v in fr['variants'].items():
+        assert v['model_file'] == f"{cm.FROZEN_SUBDIR}/bag_xgb_{k}.joblib"
+        m = joblib.load(out / v['model_file'])['model']
+        assert isinstance(m, cm.BaggedModel) and m.family == 'xgb'
+        assert type(m.models[0]).__name__ == 'XGBClassifier'
+        assert len(m.models) == cm.N_BAG
+    dec = (out / cm.DECISION_FILE).read_text(encoding='utf-8')
+    assert 'Бэггинг XGBoost по звёздам' in dec
+    assert 'на v9 это XGBoost, на v8 был LightGBM' in dec
+    assert 'params.xgb' in dec and 'SPACES[xgb]' in dec
+    assert 'LightGBM' not in dec.replace('на v8 был LightGBM', '')
+    assert len(pd.read_csv(out / 'shap_a0_fit.csv')) == len(fr['data']['feature_columns'])
+
+
+def test_flow_single_selected_baseline(e34_flow):
+    import joblib
+    fr = e34_flow['frozen']
+    out = e34_flow['out']
+    assert set(fr['baselines']) == {'majority', 'single_feature', 'lr4', 'xgb_ens', 'single_selected'}
+    b = fr['baselines']['single_selected']
+    assert b['family'] == 'xgb'
+    assert b['params'] == fr['variants']['A0']['params']
+    assert b['model_file'] == f"{cm.FROZEN_SUBDIR}/baseline_single_selected.joblib"
+    ec.load_demo_module()
+    obj = joblib.load(out / b['model_file'])['obj']
+    assert type(obj.named_steps['m']).__name__ == 'XGBClassifier'
+    res = json.loads((out / 'e34_test_results.json').read_text(encoding='utf-8'))
+    assert 'single_selected' in res['risk_coverage'] and 'lgbm_single' not in res['risk_coverage']
+    pred = pd.read_csv(out / 'e34_test_predictions.csv')
+    assert 'p_base_single_selected' in pred.columns
+
+
+def test_flow_load_models_reproduces_calib_predictions(e34_flow):
+    import e34_test
+    out = e34_flow['out']
+    fr = e34_flow['frozen']
+    ws = e34_flow['ws']
+    variants, baselines = e34_test.load_models(out, fr)
+    assert set(variants) == set(fr['variants']) and set(baselines) == set(fr['baselines'])
+    features = ec.read_features(ec.features_dir(ws['run']) / 'features_demo.csv')
+    ca = cm.labeled_signals(features, cm.load_split_ids(ws['split'], ec.PART_CALIB))
+    calib = pd.read_csv(out / cm.CALIB_PRED_FILE, dtype={'signal_id': str})
+    assert list(calib['signal_id']) == list(ca['signal_id'].astype(str))
+    for k in ['A0', 'A5']:
+        m = variants[k]
+        p, s = m['model'].predict_all(ca[m['features']].values.astype(float))
+        assert np.allclose(p, calib[f"p_{k}"].values, rtol=0, atol=1e-9)
+        assert np.allclose(s, calib[f"s_{k}"].values, rtol=0, atol=1e-9)
+
+
+def test_flow_e2_reference_column_uses_selected_family(e34_flow):
+    import e34_test
+    res = json.loads((e34_flow['out'] / 'e34_test_results.json').read_text(encoding='utf-8'))
+    rows = res['flags']['unflagged']
+    col = 'p̂ E2 XGBoost, одиночная модель (внекорзинная, среднее по 5 повторам)'
+    train_rows = [r for r in rows if r['Часть'] == ec.PART_TRAIN]
+    assert train_rows
+    for r in train_rows:
+        assert r[col] == e34_test.pct(0.2)
+        assert r['p̂ E2 ансамбль XGBoost'] == e34_test.pct(0.4)
+    report = (e34_flow['out'] / 'table_e4.md').read_text(encoding='utf-8')
+    assert 'подбор гиперпараметров XGBoost' in report and 'LightGBM' not in report
+
+
+def test_flow_freeze_stops_without_selected_params(e34_flow, tmp_path):
+    import shutil
+    import e34_freeze
+    ws = e34_flow['ws']
+    split = tmp_path / 'split'
+    shutil.copytree(ws['split'], split)
+    (split / 'e2_best_params.json').write_text(json.dumps({'params': {'lgbm': {'n_estimators': 10}}}), encoding='utf-8')
+    out = tmp_path / 'out'
+    with pytest.raises(SystemExit) as exc:
+        e34_freeze.main(['--run-dir', str(ws['run']), '--split-dir', str(split), '--out-dir', str(out), '--n-boot', '20'])
+    assert 'params.xgb' in str(exc.value)
+    assert not (out / cm.FROZEN_FILE).exists()
+    assert not (out / cm.FROZEN_SUBDIR).exists()
