@@ -296,6 +296,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description='E3/E4: fit and freeze the final system, thresholds, conformal quantiles, baselines and ablations before the test part')
     ap.add_argument('--run-dir', default=str(ec.RUN_DIR))
     ap.add_argument('--split-dir', default=str(ec.OUT_DIR))
+    ec.add_features_dir_arg(ap)
     ap.add_argument('--out-dir', default=str(cm.E3_OUT_DIR))
     ap.add_argument('--n-boot', type=int, default=cm.N_BOOT)
     ap.add_argument('--declare-only', action='store_true')
@@ -310,7 +311,7 @@ def main(argv=None):
         ec.write_text(out / cm.DECISION_FILE, declaration_md())
         return
     frozen_dir = out / cm.FROZEN_SUBDIR
-    feat_path = ec.features_dir(args.run_dir) / 'features_demo.csv'
+    feat_path = ec.features_dir(args.run_dir, args.features_dir) / 'features_demo.csv'
     features = ec.read_features(feat_path)
     cols = ec.model_feature_columns(features)
     listed = json.loads((split / ec.FEATURE_LIST_FILE).read_text(encoding='utf-8'))['features']

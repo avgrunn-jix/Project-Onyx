@@ -36,8 +36,14 @@ SPLIT_STARS_FILE = 'e1_split_stars.csv'
 FEATURE_LIST_FILE = 'e1_feature_columns.json'
 
 
-def features_dir(run_dir):
+def features_dir(run_dir, features_dir=None):
+    if features_dir:
+        return Path(features_dir)
     return Path(run_dir) / FEATURES_SUBDIR
+
+
+def add_features_dir_arg(ap):
+    ap.add_argument('--features-dir', default=None, help='folder with features_demo.csv; default is <run-dir>/' + FEATURES_SUBDIR)
 
 
 def sha256_file(path):

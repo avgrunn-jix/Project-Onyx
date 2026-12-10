@@ -103,6 +103,24 @@ End-to-end reproduction chain:
    python experiments/verify_reproducibility.py --run-dir outputs/run_v9 --split-dir outputs/experiments_v9/e1_e2 --out-dir outputs/experiments_v9/e3_e4
    ```
 
+## Path flags of the E1-E4 scripts
+
+All scripts in `experiments/` take their inputs and outputs from flags, so any extraction run can be processed without editing code. Defaults are the v8 locations, so old commands work unchanged.
+
+- `--run-dir`: folder of the extraction run (holds `run_commit.txt`, `versions.txt`).
+- `--features-dir`: folder with `features_demo.csv`, `diagnostics_stars.csv` and the other extraction files. Default: `<run-dir>/demo_aws_2000`. Accepted by `e1_split.py`, `e2_compare.py`, `e2_validate.py`, `e2_memory.py`, `e34_preproc_check.py`, `e34_freeze.py`, `e34_candidates.py`, `e34_test.py`.
+- `--split-dir`: folder with the E1/E2 results (`e1_split_stars.csv`, `e2_best_params.json`, ...). Read only. Accepted by `e2_memory.py` and the `e34_*` scripts (`e2_compare.py` and `e2_validate.py` read and write the E1/E2 folder through `--out-dir`).
+- `--out-dir`: the only folder a script writes to. When it is given, nothing is written to `outputs/experiments/`.
+- `e1_split.py --expected-commit`: commit the run must come from. Without it, the identity check takes its expectations from the run itself: `extraction_manifest.json` (row counts, pipeline version, SHA-256 of the artifacts, `git_commit`) and `run_commit.txt` must agree. Runs without a manifest (v8) are still checked against the old built-in constants. `--no-identity-check` skips the check.
+- `e2_memory.py --params`: defaults to `<split-dir>/e2_best_params.json`.
+
+Example for the v9 run on a server (the extraction files lie in `run_v9/demo_v9`, not in `demo_aws_2000`):
+
+```bash
+python experiments/e1_split.py --run-dir ~/Project-Onyx/outputs/run_v9 --features-dir ~/Project-Onyx/outputs/run_v9/demo_v9 --out-dir ~/Project-Onyx/outputs/experiments_v9/e1_e2
+python experiments/e2_memory.py --run-dir ~/Project-Onyx/outputs/run_v9 --features-dir ~/Project-Onyx/outputs/run_v9/demo_v9 --split-dir ~/Project-Onyx/outputs/experiments_v9/e1_e2 --out-dir ~/Project-Onyx/outputs/experiments_v9/e3_e4
+```
+
 ## Running tests
 
 The tests are in `tests/`, need no network access, and are run from the repository root with `pytest`. pytest is not listed in `requirements.txt`, so install it separately:

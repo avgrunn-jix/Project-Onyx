@@ -196,12 +196,12 @@ def tune(family, X, y, groups, seed):
     return configs[best], trials, n_conv
 
 
-def load_labeled_part(out_dir, run_dir, part):
+def load_labeled_part(out_dir, run_dir, part, features_dir=None):
     if part not in (ec.PART_TRAIN, ec.PART_VAL):
         raise ValueError('only the training and validation parts can be loaded here')
     stars = pd.read_csv(Path(out_dir) / ec.SPLIT_STARS_FILE, dtype={'target_id': str})
     ids = set(stars.loc[(stars['часть'] == part) & (stars['роль'] == 'размеченная'), 'target_id'])
-    f = ec.read_features(ec.features_dir(run_dir) / 'features_demo.csv')
+    f = ec.read_features(ec.features_dir(run_dir, features_dir) / 'features_demo.csv')
     df = f[ec.labeled_mask(f) & f['target_id'].isin(ids)].copy()
     df['y'] = (df['label'] == ec.LABEL_POS).astype(int)
     df = df.sort_values(['target_id', 'signal_index'], key=lambda s: s.astype(int) if s.name == 'target_id' else s).reset_index(drop=True)
@@ -501,12 +501,13 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description='E2: comparison of six model families on the training part')
     ap.add_argument('--run-dir', default=str(ec.RUN_DIR))
     ap.add_argument('--out-dir', default=str(ec.OUT_DIR))
+    ec.add_features_dir_arg(ap)
     ap.add_argument('--workers', type=int, default=1)
     ap.add_argument('--n-boot', type=int, default=N_BOOT)
     args = ap.parse_args(argv)
     warnings.filterwarnings('ignore')
     out = Path(args.out_dir)
-    df, cols = load_labeled_part(out, args.run_dir, ec.PART_TRAIN)
+    df, cols = load_labeled_part(out, args.run_dir, ec.PART_TRAIN, args.features_dir)
     X = df[cols].values.astype(float)
     y = df['y'].values.astype(int)
     groups = df['target_id'].astype(str).values
