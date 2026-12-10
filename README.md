@@ -1,6 +1,6 @@
 # Project Onyx: Explainable Exoplanet Detection Pipeline
 
-Project Onyx is a modular, transparent, and explainable machine learning pipeline for finding exoplanet candidates in Kepler and TESS photometric light curves. It searches each star for several periodic transit-like signals, matches them against the KOI/TOI catalogs, and classifies them with star-grouped bagged gradient-boosted ensembles (star-bagged LightGBM `A0` in the locked manuscript experiment protocol under `experiments/`, and XGBoost ensembles in the standalone CLI modes).
+Project Onyx is a modular, transparent, and explainable machine learning pipeline for finding exoplanet candidates in Kepler and TESS photometric light curves. It searches each star for several periodic transit-like signals, matches them against the KOI/TOI catalogs, and classifies them with star-grouped bagged gradient-boosted ensembles (star-bagged `A0` of the model family selected by the E2 rule, XGBoost on `v9`, in the locked manuscript experiment protocol under `experiments/`, and XGBoost ensembles in the standalone CLI modes).
 
 Unlike black-box deep learning systems, Onyx focuses on honest evaluation, feature explainability (SHAP), confidence-based abstention, and anomaly detection. It applies star-level data splits to prevent leakage and handles multi-planet systems.
 
@@ -85,13 +85,13 @@ End-to-end reproduction chain:
    python experiments/e2_compare.py --run-dir outputs/run_v9 --out-dir outputs/experiments_v9/e1_e2
    ```
 
-4. **Experiments E3–E4 (freeze) — pre-test freeze of bagged LightGBM `A0`, baselines, and ablations (`experiments/e34_freeze.py`).** Fits the primary **star-bagged LightGBM `A0`** ensemble (20 star-level bootstrap LightGBM models with E2 hyperparameters and median imputation), five baselines, and E4 feature-group ablations (`A0`–`A7`) on `train + val`, calibrates abstention thresholds `(t+, t-, s0)` and split-conformal quantiles on `calib` without reading `split_test_ids.csv`, and writes `E34_decision.md`, `e34_frozen.json`, and SHA-256 model hashes (commit the frozen decision and hashes before unlocking `test`):
+4. **Experiments E3–E4 (freeze) — pre-test freeze of bagged XGBoost `A0`, baselines, and ablations (`experiments/e34_freeze.py`).** The family of `A0` is the one selected by the pre-declared E2 rule (`chosen` in `e2_summary.json`; XGBoost on `v9`, LightGBM on `v8`); the script stops before fitting if that choice differs from `SELECTED_FAMILY` in `experiments/e34_common.py`. Fits the primary **star-bagged XGBoost `A0`** ensemble (20 star-level bootstrap XGBoost models built as in E2, with E2 hyperparameters `params.xgb` and median imputation), five baselines (the fifth is the single unbagged model of the E2-selected family), and E4 feature-group ablations (`A0`–`A7`) on `train + val`, calibrates abstention thresholds `(t+, t-, s0)` and split-conformal quantiles on `calib` without reading `split_test_ids.csv`, and writes `E34_decision.md`, `e34_frozen.json`, and SHA-256 model hashes (commit the frozen decision and hashes before unlocking `test`):
 
    ```bash
    python experiments/e34_freeze.py --run-dir outputs/run_v9 --split-dir outputs/experiments_v9/e1_e2 --out-dir outputs/experiments_v9/e3_e4
    ```
 
-5. **Experiments E3–E4 (test) — guarded single-shot evaluation on the locked test split (`experiments/e34_test.py`).** Verifies that `E34_decision.md` and `e34_frozen.json` are committed with a clean working tree and matching model SHA-256 hashes, then unlocks `split_test_ids.csv` once to evaluate frozen **bagged LightGBM `A0`**, baselines, and E4 ablations (`E34_test_report.md`, `table_e4.md`, `e34_test_run.json`):
+5. **Experiments E3–E4 (test) — guarded single-shot evaluation on the locked test split (`experiments/e34_test.py`).** Verifies that `E34_decision.md` and `e34_frozen.json` are committed with a clean working tree and matching model SHA-256 hashes, then unlocks `split_test_ids.csv` once to evaluate frozen **star-bagged XGBoost `A0`** (the E2-selected family), baselines, and E4 ablations (`E34_test_report.md`, `table_e4.md`, `e34_test_run.json`):
 
    ```bash
    python experiments/e34_test.py --run-dir outputs/run_v9 --split-dir outputs/experiments_v9/e1_e2 --out-dir outputs/experiments_v9/e3_e4
