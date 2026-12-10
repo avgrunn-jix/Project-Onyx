@@ -1,0 +1,365 @@
+{
+  "created_utc": "2026-12-10T05:46:22Z",
+  "seed": 42,
+  "fractions": {
+    "обучение": 0.5,
+    "валидация": 0.15,
+    "калибровка": 0.15,
+    "тест": 0.2
+  },
+  "run_dir": "outputs/run_v9",
+  "run_commit": "4159fab07c58d89fe1624abf7bc7ada2f786a090",
+  "repo_commit": "4159fab07c58d89fe1624abf7bc7ada2f786a090",
+  "repo_branch": "main",
+  "pipeline_version": [
+    "9|quick=0|flatten_days=3|max_signals=4"
+  ],
+  "input_files": {
+    "outputs/run_v9/demo_v9/features_demo.csv": {
+      "sha256": "3cd3250b856a3454f719e62fc9c60382eb8a668eb1fe6c5bb553631075786e64",
+      "lines": 3221,
+      "bytes": 2632528
+    },
+    "outputs/run_v9/demo_v9/features_demo_inverted.csv": {
+      "sha256": "573dbd8e3c8c05eed674fb7937975c6b7494584056b6c6bd8afabdf16c3c821c",
+      "lines": 2504,
+      "bytes": 2032016
+    },
+    "outputs/run_v9/demo_v9/features_demo_failed.csv": {
+      "sha256": "76c4330a5f5efcb435e39caa09a89d70b79b77da183a4adbfcacbdf471688927",
+      "lines": 25,
+      "bytes": 2752
+    },
+    "outputs/run_v9/demo_v9/diagnostics_stars.csv": {
+      "sha256": "60fb1cb2e28907678d72018e2ce156612af40cc6d94b380de33607c8d583b5d7",
+      "lines": 2001,
+      "bytes": 493566
+    },
+    "outputs/run_v9/demo_v9/summary.md": {
+      "sha256": "5225c705e75ceda601e0c5967f9b2824bc4a5ed82f3d7a61ed76533f79183a7c",
+      "lines": 2942,
+      "bytes": 478870
+    },
+    "outputs/run_v9/demo_v9/demo_stars_split.csv": {
+      "sha256": "62cfedf61a40cec0045de80788dfbec6e616873132f25d51b41decb51a5626b6",
+      "lines": 1977,
+      "bytes": 63499
+    },
+    "outputs/run_v9/run_commit.txt": {
+      "sha256": "9e4e346f9792adf20fcd17235fd1de26c9971ce1e528a8148a149f1cb96458fb",
+      "lines": 1,
+      "bytes": 41
+    },
+    "outputs/run_v9/versions.txt": {
+      "sha256": "dab9044a0ddb78696fb33653f0dac674c2fdc0d595a8b2ed6c6713a5226edcad",
+      "lines": 84,
+      "bytes": 1458
+    }
+  },
+  "labels_file": {
+    "path": "data/labels/kepler_labels.csv",
+    "source": "NASA Exoplanet Archive, таблица cumulative (KOI)",
+    "access_date_note": "дата последнего коммита файла в git; архив не запрашивался",
+    "last_commit": "8b698117a64ee19f37d10e3b55657dba8076057b",
+    "last_commit_date": "2026-12-09T22:49:55+05:00",
+    "sha256_working_copy": "1c95694f3e819a3b6dab4bb593051979382fcdf342f07b70ecca7225c7aac0b0",
+    "rows": 9564,
+    "columns": [
+      "target_id",
+      "label",
+      "catalog_period",
+      "koi_depth",
+      "koi_time0bk",
+      "koi_duration",
+      "koi_fpflag_nt",
+      "koi_fpflag_ss",
+      "koi_fpflag_co",
+      "koi_fpflag_ec"
+    ],
+    "dispositions": {
+      "FALSE POSITIVE": 4839,
+      "CONFIRMED": 2748,
+      "CANDIDATE": 1977
+    }
+  },
+  "flow": {
+    "labeled_signals": 555,
+    "labeled_pos": 278,
+    "labeled_neg": 277,
+    "labeled_stars": 482
+  },
+  "outputs_sha256": {
+    "e1_split_stars.csv": "81917de04a616a8cc0762f095b67da5a161c9984269ea80fc759822d104f5887",
+    "split_test_ids.csv": "604ecffe882935a03ae5c5db02f8a3db6a526e1cf51d7d374ee4af9f79773678",
+    "split_calib_ids.csv": "ed6ccc79a39e66e4bab052d9607ce37fe40f5e97afc1cb64b8716a429d774183",
+    "e1_signal_registry.csv": "431990017c1a3acc2323a2126bde0effc03ddb04a9c67aa94a66c9306879c3cb",
+    "e1_feature_columns.json": "1fa73a69de78385bcb500a7a18baee5874119399521e381ddeeeae8facdcbb7f"
+  },
+  "hash_method": "sha256_file_norm: для .csv/.json/.md/.txt/.py окончания строк CRLF приводятся к LF, остальные файлы побайтно",
+  "ephemeris_clusters": {
+    "rule": "звёзды с размеченными сигналами, совпадающими по bls_period_d в пределах 0.1% и по фазе bls_epoch в пределах 5% периода, если хотя бы у одного сигнала пары koi_fpflag_ec = 1; связные компоненты целиком в одной части",
+    "n_clusters": 13,
+    "n_stars": 50,
+    "clusters": [
+      {
+        "stars": [
+          "2571075",
+          "2708445",
+          "3336476"
+        ],
+        "signals": [
+          "2571075_0",
+          "2708445_0",
+          "3336476_0"
+        ],
+        "period_d_median": 1.8912796818711544,
+        "parts": [
+          "обучение"
+        ],
+        "part": "обучение"
+      },
+      {
+        "stars": [
+          "3337432",
+          "3439096"
+        ],
+        "signals": [
+          "3337432_0",
+          "3439096_0"
+        ],
+        "period_d_median": 2.9760112363709514,
+        "parts": [
+          "валидация"
+        ],
+        "part": "валидация"
+      },
+      {
+        "stars": [
+          "5201115",
+          "5288570",
+          "5288577"
+        ],
+        "signals": [
+          "5201115_1",
+          "5288570_0",
+          "5288577_0"
+        ],
+        "period_d_median": 1.7285407480172437,
+        "parts": [
+          "калибровка"
+        ],
+        "part": "калибровка"
+      },
+      {
+        "stars": [
+          "5385410",
+          "5385439",
+          "5471489",
+          "5471496"
+        ],
+        "signals": [
+          "5385410_1",
+          "5385439_0",
+          "5471489_0",
+          "5471496_0"
+        ],
+        "period_d_median": 12.425335856802572,
+        "parts": [
+          "обучение"
+        ],
+        "part": "обучение"
+      },
+      {
+        "stars": [
+          "5444334",
+          "5444392",
+          "5529738"
+        ],
+        "signals": [
+          "5444334_0",
+          "5444392_0",
+          "5529738_0"
+        ],
+        "period_d_median": 0.7597608279331162,
+        "parts": [
+          "обучение"
+        ],
+        "part": "обучение"
+      },
+      {
+        "stars": [
+          "5738634",
+          "5738698"
+        ],
+        "signals": [
+          "5738634_0",
+          "5738698_0"
+        ],
+        "period_d_median": 2.4043709260583777,
+        "parts": [
+          "обучение"
+        ],
+        "part": "обучение"
+      },
+      {
+        "stars": [
+          "6953281",
+          "7031992",
+          "7032687",
+          "7115463",
+          "7115661",
+          "7117513",
+          "7281616",
+          "7366065"
+        ],
+        "signals": [
+          "6953281_0",
+          "7031992_0",
+          "7032687_0",
+          "7115463_0",
+          "7115661_0",
+          "7117513_0",
+          "7281616_0",
+          "7366065_0"
+        ],
+        "period_d_median": 0.5668001863550804,
+        "parts": [
+          "обучение"
+        ],
+        "part": "обучение"
+      },
+      {
+        "stars": [
+          "9592575",
+          "9592579"
+        ],
+        "signals": [
+          "9592575_0",
+          "9592579_0"
+        ],
+        "period_d_median": 2.6375467725396335,
+        "parts": [
+          "тест"
+        ],
+        "part": "тест"
+      },
+      {
+        "stars": [
+          "9640924",
+          "9640985"
+        ],
+        "signals": [
+          "9640924_0",
+          "9640985_0"
+        ],
+        "period_d_median": 2.1781339511740194,
+        "parts": [
+          "калибровка"
+        ],
+        "part": "калибровка"
+      },
+      {
+        "stars": [
+          "9777724",
+          "9838804",
+          "9899065",
+          "9899181",
+          "9899233",
+          "9899280",
+          "9899352",
+          "9899410",
+          "9959494",
+          "9959589",
+          "9959765"
+        ],
+        "signals": [
+          "9777724_0",
+          "9838804_0",
+          "9899065_0",
+          "9899181_0",
+          "9899233_0",
+          "9899280_0",
+          "9899352_0",
+          "9899410_0",
+          "9959494_0",
+          "9959589_0",
+          "9959765_0"
+        ],
+        "period_d_median": 1.3325532664811128,
+        "parts": [
+          "обучение"
+        ],
+        "part": "обучение"
+      },
+      {
+        "stars": [
+          "10031656",
+          "10031907"
+        ],
+        "signals": [
+          "10031656_0",
+          "10031907_0"
+        ],
+        "period_d_median": 8.589770220334053,
+        "parts": [
+          "калибровка"
+        ],
+        "part": "калибровка"
+      },
+      {
+        "stars": [
+          "10341831",
+          "10341913",
+          "10342041",
+          "10407047",
+          "10470882",
+          "10471204"
+        ],
+        "signals": [
+          "10341831_0",
+          "10341913_0",
+          "10342041_0",
+          "10407047_0",
+          "10470882_0",
+          "10471204_0"
+        ],
+        "period_d_median": 0.9337397835916419,
+        "parts": [
+          "обучение"
+        ],
+        "part": "обучение"
+      },
+      {
+        "stars": [
+          "11912911",
+          "11913073"
+        ],
+        "signals": [
+          "11912911_0",
+          "11913073_0"
+        ],
+        "period_d_median": 3.7478435019585827,
+        "parts": [
+          "обучение"
+        ],
+        "part": "обучение"
+      }
+    ]
+  },
+  "packages": {
+    "python": "3.12.3",
+    "numpy": "2.5.5",
+    "pandas": "2.3.3",
+    "scipy": "1.18.1",
+    "sklearn": "1.10.0",
+    "xgboost": "3.4.1",
+    "lightgbm": "4.7.0",
+    "matplotlib": "3.11.2",
+    "shap": "0.54.1",
+    "psutil": "7.2.2"
+  },
+  "showcase_excluded": {
+    "target_id": "4852528",
+    "reason": "витринная система"
+  }
+}
