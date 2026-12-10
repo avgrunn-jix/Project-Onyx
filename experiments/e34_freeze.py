@@ -20,24 +20,46 @@ import e34_common as cm
 import exp_common as ec
 from onyx_report import mean_abs_shap_table, reliability_table, wilson_interval
 
-BASELINES = ['majority', 'single_feature', 'lr4', 'xgb_ens', 'lgbm_single']
+BASELINES = ['majority', 'single_feature', 'lr4', 'xgb_ens', 'single_selected']
 CODE_FILES = ['e34_freeze.py', 'e34_common.py', 'e34_test.py', 'e2_compare.py', 'exp_common.py']
 BASELINE_NAMES = {
     'majority': '(1) всегда класс большинства',
     'single_feature': '(2) один признак',
     'lr4': '(3) логистическая регрессия (4 признака)',
     'xgb_ens': '(4) текущая система: ансамбль XGBoost',
-    'lgbm_single': '(5) одиночный LightGBM (справочно)',
+    'single_selected': f"(5) одиночная модель {cm.SELECTED_FAMILY_NAME} из E2 (справочно)",
 }
+FAMILY_FIXED_ARGS = {
+    'xgb': "n_jobs = 1, eval_metric = 'logloss', tree_method = 'hist'",
+    'lgbm': 'n_jobs = 1, subsample_freq = 1, verbose = −1',
+    'rf': 'n_jobs = 1',
+}
+
+
+class FamilyMismatch(SystemExit):
+    pass
+
+
+def e2_selected_family(split_dir):
+    path = Path(split_dir) / cm.E2_SUMMARY_FILE
+    if not path.exists():
+        raise FamilyMismatch(f"e34_freeze.py остановлен: нет {path}, выбор семейства E2 неизвестен; сначала запустите experiments/e2_compare.py")
+    chosen = json.loads(path.read_text(encoding='utf-8')).get(cm.E2_CHOICE_KEY)
+    if chosen != cm.SELECTED_FAMILY:
+        raise FamilyMismatch(f"e34_freeze.py остановлен: правило E2 выбрало семейство {chosen!r} ({path.name}, поле {cm.E2_CHOICE_KEY}), а система A0 построена для e34_common.SELECTED_FAMILY = {cm.SELECTED_FAMILY!r}; согласуйте SELECTED_FAMILY с выбором E2 и объявите решение заново")
+    return chosen
 
 
 def declaration_md():
     t = cm.TARGETS
+    fam = cm.SELECTED_FAMILY
+    name = cm.SELECTED_FAMILY_NAME
     lines = [ec.heading(1, 'E3–E4. Замороженное решение до раскрытия тестовой части')]
     lines.append('Файл формирует experiments/e34_freeze.py. Разделы «Определение системы», «Цели», «Правило решения и выбор порогов», «Конформный вариант», «Ранжирование», «Эталоны» и «Абляции» объявлены до расчёта (первая версия файла закоммичена до запуска подгонки, см. git log по этому файлу); раздел «Результаты на калибровочной части» дописан расчётом. Файл номеров тестовых звёзд скриптом e34_freeze.py не читается (имя этого файла в коде e34_freeze.py не встречается).\n\n')
     lines.append(ec.heading(2, 'Определение системы'))
-    lines.append(f"- Бэггинг LightGBM по звёздам: {cm.N_BAG} моделей; каждая обучается на бутстреп-выборке звёзд (звёзды с возвращением, все сигналы выбранной звезды берутся вместе; если в выборке один класс, она вытягивается заново).\n")
-    lines.append('- Гиперпараметры LightGBM — итоговые из E2 (outputs/experiments/e1_e2/e2_best_params.json, ключ params.lgbm), без нового подбора; random_state каждой модели и выборки звёзд выводятся из seed 42 (numpy RandomState(42)); n_jobs = 1, subsample_freq = 1, как в E2.\n')
+    lines.append(f"- Бэггинг {name} по звёздам: {cm.N_BAG} моделей; каждая обучается на бутстреп-выборке звёзд (звёзды с возвращением, все сигналы выбранной звезды берутся вместе; если в выборке один класс, она вытягивается заново).\n")
+    lines.append(f"- Семейство системы A0 — то, что выбрало объявленное заранее правило E2 (поле {cm.E2_CHOICE_KEY} в {cm.E2_SUMMARY_FILE}): на v9 это {name}, на v8 был LightGBM. e34_freeze.py до обучения сверяет выбор E2 с SELECTED_FAMILY = '{fam}' в e34_common.py и при расхождении останавливается.\n")
+    lines.append(f"- Гиперпараметры {name} — итоговые из E2 (outputs/experiments/e1_e2/e2_best_params.json, ключ params.{fam}), без нового подбора; random_state каждой модели и выборки звёзд выводятся из seed 42 (numpy RandomState(42)); модель строится как в E2 (e2_compare.build_estimator): {FAMILY_FIXED_ARGS[fam]}.\n")
     lines.append('- Признаки: 38 столбцов compute_feature_columns(df, exclude_coverage=True). Предобработка: только импутация медианой, обученная на данных подгонки; без логарифма и стандартизации.\n')
     lines.append('- p̂ — среднее вероятностей класса CONFIRMED по 20 моделям, s — стандартное отклонение между моделями (numpy std, ddof = 0).\n')
     lines.append(f"- Подгонка — на объединении «{ec.PART_TRAIN} + {ec.PART_VAL}» (валидация использовалась только для подтверждения выбора в E2, не для подбора); калибровочная и тестовая части в подгонке не участвуют.\n")
@@ -64,9 +86,9 @@ def declaration_md():
     lines.append('2. Один признак — признак с наибольшим ROC-AUC на «обучение + валидация» среди 38 (ориентированный: max(AUC, 1 − AUC), пропуски заменены медианой). Оценка p — одномерная логистическая регрессия на sign(x)·log1p(|x|) после стандартизации (монотонна по x); порог — значение признака, при котором p = 0,5.\n')
     lines.append('3. Логистическая регрессия на четырёх признаках блока «Логистическая регрессия (4 признака)» из 3_demo_pipeline.py (список lr_features читается из исходника), с предобработкой get_ml_pipeline, LogisticRegression(random_state=42).\n')
     lines.append('4. Текущая система — ансамбль XGBoost из основного конвейера: get_ml_pipeline (медиана, log1p(max(x, 0)), RobustScaler) и fit_bootstrap_ensemble, 20 моделей, seed 42 (класс EnsembleModel из e2_compare.py).\n')
-    lines.append('5. Одиночный LightGBM без бэггинга с гиперпараметрами E2 (справочная строка).\n\n')
+    lines.append(f"5. Одиночная модель выбранного в E2 семейства ({name}) без бэггинга, с гиперпараметрами E2 и с той же сборкой, что в E2 (e2_compare.build_estimator: импутация медианой и модель); справочная строка.\n\n")
     lines.append(ec.heading(2, 'Абляции E4'))
-    lines.append('Для каждого варианта процедура повторяется целиком: подбор гиперпараметров LightGBM строго на обучающей части (12 испытаний, внутренняя StratifiedGroupKFold(3) по звёздам, критерий logloss, seed 42, пространство поиска SPACES[lgbm] из e2_compare.py — функция e2_compare.tune, как в E2), бэггинг 20 моделей на «обучение + валидация», пороги на калибровочной части по основной цели (а). Для A0 подбор повторяется для проверки, а замороженной моделью A0 служит основная система с гиперпараметрами из файла E2. Группы признаков — константы onyx_report.py: GEOMETRY_COLS, CENTROID_COLS, SECONDARY_COLS, STAR_FEATURE_COLS, DIAGNOSTIC_GROUPS.\n\n')
+    lines.append(f"Для каждого варианта процедура повторяется целиком: подбор гиперпараметров {name} строго на обучающей части (12 испытаний, внутренняя StratifiedGroupKFold(3) по звёздам, критерий logloss, seed 42, пространство поиска SPACES[{fam}] из e2_compare.py — функция e2_compare.tune, как в E2), бэггинг 20 моделей на «обучение + валидация», пороги на калибровочной части по основной цели (а). Для A0 подбор повторяется для проверки, а замороженной моделью A0 служит основная система с гиперпараметрами из файла E2. Группы признаков — константы onyx_report.py: GEOMETRY_COLS, CENTROID_COLS, SECONDARY_COLS, STAR_FEATURE_COLS, DIAGNOSTIC_GROUPS.\n\n")
     lines.append('- A0 полная; A1 без transit_count, gap_fraction и n_transits_observed (n_transits_observed почти совпадает с transit_count); A2 без bls_period_d и duty_cycle (иначе период восстанавливается точно как bls_duration_d / duty_cycle; косвенно период остаётся в duration_ratio и bls_duration_d); A3 без CENTROID_COLS; A4 без SECONDARY_COLS (в модель из них входят только столбцы, не исключённые onyx_features.py); A5 = A3 + A4; A6 без STAR_FEATURE_COLS и без производных от параметров звезды implied_radius_rjup и duration_ratio; A7 = A3 + A4 + A1 + A2 одновременно.\n\n')
     lines.append(ec.heading(2, 'Порядок раскрытия теста'))
     lines.append('experiments/e34_test.py читает файл номеров тестовых звёзд только после проверки: этот файл закоммичен, рабочее дерево по нему и по e34_frozen.json чистое, sha256 сохранённых моделей совпадают с записанными в e34_frozen.json. Тест раскрывается один раз; повторный запуск помечается как «повторно, после просмотра теста».\n')
@@ -149,7 +171,7 @@ def s0_binding_line(binding):
     return 'Влияние s₀ на калибровочной части (A0; только вывод, правило не менялось). ' + '; '.join(parts) + '.'
 
 
-def lgbm_shap(model, X):
+def tree_shap(model, X):
     import shap
     Xi = model.imputer.transform(X)
     parts = []
@@ -220,6 +242,7 @@ def threshold_line(rec, name):
 def results_md(fr, calib_df, rel_calib, shap_tab):
     d = fr['data']
     lines = ['\n' + ec.heading(2, 'Результаты на калибровочной части (дописаны расчётом)')]
+    lines.append(f"Система A0: {fr['system']['name']}; выбор E2 ({cm.E2_SUMMARY_FILE}, поле {cm.E2_CHOICE_KEY}) = '{fr['system']['e2_chosen']}', совпадает с SELECTED_FAMILY.\n\n")
     lines.append(f"Подгонка: {d['n_fit']} сигналов на {d['n_fit_stars']} звёздах (CONFIRMED {d['n_fit_pos']}, FALSE POSITIVE {d['n_fit'] - d['n_fit_pos']}). Калибровочная часть: {d['n_calib']} сигналов на {d['n_calib_stars']} звёздах (CONFIRMED {d['n_calib_pos']}, FALSE POSITIVE {d['n_calib'] - d['n_calib_pos']}). Звёзды подгонки и калибровки не пересекаются.\n\n")
     a0 = fr['variants']['A0']
     lines.append(f"Гиперпараметры A0 (из E2): `{json.dumps(a0['params'], ensure_ascii=False)}`. Повторный подбор на обучающей части дал {'те же значения' if a0['tuned_equals_e2'] else 'другие значения: ' + json.dumps(a0['tuned_params'], ensure_ascii=False)}.\n\n")
@@ -260,7 +283,7 @@ def results_md(fr, calib_df, rel_calib, shap_tab):
     lines.append(f"- {BASELINE_NAMES['single_feature']}: {sf['feature']} (ориентированный ROC-AUC на подгонке {ec.fmt_num(sf['fit_auc'])}, направление «{sf['direction']}»), порог p = 0,5 при {sf['feature']} {sf['direction']} {q_text(sf['threshold'], 6)}.\n")
     lines.append(f"- {BASELINE_NAMES['lr4']}: признаки {', '.join(b['lr4']['features'])}.\n")
     lines.append(f"- {BASELINE_NAMES['xgb_ens']}: {b['xgb_ens']['n_models']} моделей.\n")
-    lines.append(f"- {BASELINE_NAMES['lgbm_single']}: гиперпараметры E2.\n\n")
+    lines.append(f"- {BASELINE_NAMES['single_selected']}: гиперпараметры E2 (params.{b['single_selected']['family']}).\n\n")
     lines.append(ec.heading(3, 'Важность признаков A0 (средний |SHAP|, сигналы «обучение + валидация»)'))
     lines.append(ec.md_table(pd.DataFrame({'Место': shap_tab['Место'].head(10), 'Признак': shap_tab['Признак'].head(10), 'Средний модуль SHAP': [ec.fmt_num(v, 4) for v in shap_tab['mean_abs_shap'].head(10)], 'Доля от суммы': [str(v).replace('.', ',') for v in shap_tab['Доля от суммы по всем признакам'].head(10)]})))
     lines.append(f"\nTreeExplainer на каждой из {cm.N_BAG} моделей бэггинга (лог-шансы), среднее |SHAP| по сигналам подгонки и по моделям. На тестовой части SHAP не считался.\n\n")
@@ -278,12 +301,14 @@ def main(argv=None):
     ap.add_argument('--declare-only', action='store_true')
     args = ap.parse_args(argv)
     warnings.filterwarnings('ignore')
+    split = Path(args.split_dir)
+    fam = cm.SELECTED_FAMILY
+    e2_chosen = e2_selected_family(split)
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
     if args.declare_only:
         ec.write_text(out / cm.DECISION_FILE, declaration_md())
         return
-    split = Path(args.split_dir)
     frozen_dir = out / cm.FROZEN_SUBDIR
     feat_path = ec.features_dir(args.run_dir) / 'features_demo.csv'
     features = ec.read_features(feat_path)
@@ -301,17 +326,20 @@ def main(argv=None):
     Xf, yf, gf = df_fit[cols].values.astype(float), df_fit['y'].values.astype(int), df_fit['target_id'].astype(str).values
     Xc, yc, gc = df_ca[cols].values.astype(float), df_ca['y'].values.astype(int), df_ca['target_id'].astype(str).values
     params_path = split / 'e2_best_params.json'
-    e2_params = json.loads(params_path.read_text(encoding='utf-8'))['params']['lgbm']
+    e2_all_params = json.loads(params_path.read_text(encoding='utf-8'))['params']
+    if fam not in e2_all_params:
+        raise FamilyMismatch(f"e34_freeze.py остановлен: в {params_path.name} нет гиперпараметров params.{fam} выбранного семейства")
+    e2_params = e2_all_params[fam]
     variants = cm.variant_definitions(cols)
     calib = pd.DataFrame({'signal_id': df_ca['signal_id'].values, 'target_id': gc, 'y': yc})
     vrec = {}
     models = {}
     for key, var in variants.items():
         idx = [cols.index(c) for c in var['features']]
-        tuned, trials, _ = e2.tune('lgbm', Xtr[:, idx], ytr, gtr, ec.SEED)
+        tuned, trials, _ = e2.tune(fam, Xtr[:, idx], ytr, gtr, ec.SEED)
         tuned = {k: e2.py(v) for k, v in tuned.items()}
         params = dict(e2_params) if key == 'A0' else tuned
-        model = cm.BaggedLGBM(params, seed=ec.SEED, n_models=cm.N_BAG).fit(Xf[:, idx], yf, gf)
+        model = cm.BaggedModel(fam, params, seed=ec.SEED, n_models=cm.N_BAG).fit(Xf[:, idx], yf, gf)
         models[key] = model
         p, s = model.predict_all(Xc[:, idx])
         calib[f"p_{key}"] = p
@@ -321,11 +349,11 @@ def main(argv=None):
         for k in cm.TARGETS:
             if th[k]['reachable']:
                 calib[f"verdict_{key}_{k}"] = cm.verdicts(p, s, th[k]['t_plus'], th[k]['t_minus'], th[k]['s0'])
-        fname = f"bag_lgbm_{key}.joblib"
+        fname = f"bag_{fam}_{key}.joblib"
         sha = dump_model({'variant': key, 'features': var['features'], 'model': model}, frozen_dir / fname)
         bag_stars = sorted(set(s for b in model.bag_stars for s in b))
         vrec[key] = {'title': var['title'], 'removed': var['removed'], 'n_features': len(var['features']), 'features': var['features'], 'params': params,
-                     'params_source': 'e2_best_params.json: params.lgbm' if key == 'A0' else 'e2_compare.tune на обучающей части', 'tuned_params': tuned,
+                     'params_source': f"e2_best_params.json: params.{fam}" if key == 'A0' else 'e2_compare.tune на обучающей части', 'tuned_params': tuned,
                      'tuned_equals_e2': tuned == e2_params, 'tuning_trials': [{'trial': t['trial'], 'logloss': t['logloss'], 'params': t['params']} for t in trials],
                      'bag_random_states': [int(m.random_state) for m in model.models], 'bag_star_union_sha256': ids_sha(bag_stars), 'n_bag_stars_union': len(bag_stars),
                      'model_file': f"{cm.FROZEN_SUBDIR}/{fname}", 'model_sha256': sha, 'thresholds': th}
@@ -356,8 +384,8 @@ def main(argv=None):
     base['lr4'] = {'features': lr_cols, 'obj': lr}
     ens = e2.EnsembleModel(ec.SEED).fit(Xf, yf, gf)
     base['xgb_ens'] = {'n_models': ens.n_models, 'obj': ens}
-    single = e2.build_estimator('lgbm', e2_params, ec.SEED).fit(Xf, yf)
-    base['lgbm_single'] = {'params': e2_params, 'obj': single}
+    single = e2.build_estimator(fam, e2_params, ec.SEED).fit(Xf, yf)
+    base['single_selected'] = {'family': fam, 'params': e2_params, 'obj': single}
     brec = {}
     for k in BASELINES:
         obj = base[k].pop('obj')
@@ -368,16 +396,16 @@ def main(argv=None):
     calib.to_csv(calib_path, index=False, encoding='utf-8', lineterminator='\n', float_format='%.10g')
     rel_calib = reliability_table(yc, pA, n_bins=5)
     reliability_figure(yc.astype(float), pA, out / 'reliability_calib.png', 'Надёжность p̂ системы A0, калибровочная часть')
-    sv = lgbm_shap(models['A0'], Xf)
+    sv = tree_shap(models['A0'], Xf)
     shap_tab, n_shap = mean_abs_shap_table(sv, cols, top=len(cols))
     shap_tab.to_csv(out / 'shap_a0_fit.csv', index=False, encoding='utf-8', lineterminator='\n')
     fr = {
         'seed': ec.SEED,
-        'system': {'name': 'бэггинг LightGBM по звёздам', 'n_models': cm.N_BAG, 'imputation': 'median', 'transform': 'нет', 'fit_parts': [ec.PART_TRAIN, ec.PART_VAL],
+        'system': {'name': f"бэггинг {cm.SELECTED_FAMILY_NAME} по звёздам", 'family': fam, 'e2_chosen': e2_chosen, 'family_source': f"{cm.E2_SUMMARY_FILE}: {cm.E2_CHOICE_KEY}", 'n_models': cm.N_BAG, 'imputation': 'median', 'transform': 'нет', 'fit_parts': [ec.PART_TRAIN, ec.PART_VAL],
                    'p_hat': 'среднее вероятностей моделей', 's': 'стандартное отклонение вероятностей между моделями (ddof=0)'},
         'data': {'features_file': display_path(feat_path), 'features_sha256': ec.sha256_file_norm(feat_path),
                  'e1_split_stars_sha256': ec.sha256_file_norm(split / ec.SPLIT_STARS_FILE), 'split_calib_ids_sha256': ec.sha256_file_norm(split / cm.CALIB_IDS_FILE),
-                 'e2_best_params_sha256': ec.sha256_file_norm(params_path), 'hash_method': 'sha256_file_norm', 'feature_columns': cols,
+                 'e2_best_params_sha256': ec.sha256_file_norm(params_path), 'e2_summary_sha256': ec.sha256_file_norm(split / cm.E2_SUMMARY_FILE), 'hash_method': 'sha256_file_norm', 'feature_columns': cols,
                  'n_train': int(len(df_tr)), 'n_fit': int(len(df_fit)), 'n_fit_stars': int(len(set(gf))), 'n_fit_pos': int(yf.sum()),
                  'n_calib': int(len(df_ca)), 'n_calib_stars': int(len(set(gc))), 'n_calib_pos': int(yc.sum()),
                  'fit_signal_ids_sha256': ids_sha(list(df_fit['signal_id'])), 'calib_signal_ids_sha256': ids_sha(list(df_ca['signal_id']))},

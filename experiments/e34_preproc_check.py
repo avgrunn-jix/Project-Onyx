@@ -17,6 +17,7 @@ from sklearn.preprocessing import FunctionTransformer, RobustScaler, StandardSca
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import e2_compare as e2
+import e34_common as cm
 import exp_common as ec
 
 E3_OUT_DIR = ec.ROOT / 'outputs' / 'experiments' / 'e3_e4'
@@ -27,8 +28,8 @@ NAMES = {
     'c': '(в) медиана, StandardScaler (без логарифма)',
     'd': '(г) без преобразований (пропуски передаются XGBoost как есть)',
 }
-REF_LGBM = 'lgbm_e2'
-REF_NAME = 'Справочно: одиночный LightGBM из E2 (e2_oof_predictions.csv)'
+REF_SELECTED = f"{cm.SELECTED_FAMILY}_e2"
+REF_NAME = f"Справочно: одиночная модель {cm.SELECTED_FAMILY_NAME} из E2, выбранное семейство (e2_oof_predictions.csv)"
 METRICS = ['roc_auc', 'ap', 'brier', 'risk@0.50', 'risk@0.70', 'risk@0.90', 'aurc']
 METRIC_LABELS = {'roc_auc': 'ROC-AUC', 'ap': 'AP', 'brier': 'Brier', 'risk@0.50': 'Risk@50%', 'risk@0.70': 'Risk@70%', 'risk@0.90': 'Risk@90%', 'aurc': 'AURC'}
 
@@ -110,7 +111,7 @@ def copy_matches_pipeline(X):
 def e2_reference(out_dir, df):
     oof = pd.read_csv(Path(out_dir) / 'e2_oof_predictions.csv', dtype={'signal_id': str, 'target_id': str})
     res = {}
-    for fam in ['xgb_ens', 'lgbm']:
+    for fam in ['xgb_ens', cm.SELECTED_FAMILY]:
         sub = oof[oof['model'] == fam].set_index('signal_id').loc[df['signal_id'].values]
         res[fam] = {s: sub[f"p_seed{s}"].values.astype(float) for s in e2.REPEAT_SEEDS}
     return res
@@ -136,13 +137,13 @@ def conclusion(point, draws):
     for k in ['b', 'c', 'd']:
         lo, hi = ec.percentile_ci(draws[k]['roc_auc'] - draws['a']['roc_auc'])
         parts.append(f"{NAMES[k].split(' ')[0]}: ΔROC-AUC {ec.fmt_num(point[k]['roc_auc'] - point['a']['roc_auc'])} ({ec.fmt_num(lo)}; {ec.fmt_num(hi)}), интервал {'включает' if lo <= 0 <= hi else 'не включает'} 0")
-    lo, hi = ec.percentile_ci(draws[REF_LGBM]['roc_auc'] - draws['a']['roc_auc'])
+    lo, hi = ec.percentile_ci(draws[REF_SELECTED]['roc_auc'] - draws['a']['roc_auc'])
     best = max(['b', 'c', 'd'], key=lambda k: point[k]['roc_auc'])
-    lo2, hi2 = ec.percentile_ci(draws[REF_LGBM]['roc_auc'] - draws[best]['roc_auc'])
+    lo2, hi2 = ec.percentile_ci(draws[REF_SELECTED]['roc_auc'] - draws[best]['roc_auc'])
     return ('Разности с текущей предобработкой: ' + '; '.join(parts) + '. '
-            f"Разность одиночного LightGBM из E2 с вариантом (а): ΔROC-AUC {ec.fmt_num(point[REF_LGBM]['roc_auc'] - point['a']['roc_auc'])} ({ec.fmt_num(lo)}; {ec.fmt_num(hi)}); "
-            f"с лучшим из вариантов (б)–(г), {NAMES[best].split(' ')[0]}: {ec.fmt_num(point[REF_LGBM]['roc_auc'] - point[best]['roc_auc'])} ({ec.fmt_num(lo2)}; {ec.fmt_num(hi2)}). "
-            + ('Смена предобработки ансамбля сдвигает ROC-AUC меньше чем на 0,005, а разрыв с одиночным LightGBM сохраняется и с лучшим вариантом: обнуление отрицательных значений этот разрыв не объясняет.\n'
+            f"Разность одиночной модели {cm.SELECTED_FAMILY_NAME} из E2 с вариантом (а): ΔROC-AUC {ec.fmt_num(point[REF_SELECTED]['roc_auc'] - point['a']['roc_auc'])} ({ec.fmt_num(lo)}; {ec.fmt_num(hi)}); "
+            f"с лучшим из вариантов (б)–(г), {NAMES[best].split(' ')[0]}: {ec.fmt_num(point[REF_SELECTED]['roc_auc'] - point[best]['roc_auc'])} ({ec.fmt_num(lo2)}; {ec.fmt_num(hi2)}). "
+            + (f"Смена предобработки ансамбля сдвигает ROC-AUC меньше чем на 0,005, а разрыв с одиночной моделью {cm.SELECTED_FAMILY_NAME} сохраняется и с лучшим вариантом: обнуление отрицательных значений этот разрыв не объясняет.\n"
                if max(abs(point[k]['roc_auc'] - point['a']['roc_auc']) for k in ['b', 'c', 'd']) < 0.005 and lo2 > 0 else 'Вывод о причине разрыва по этим данным не делается.\n'))
 
 
@@ -152,8 +153,8 @@ def build_report(df, cols, avg, draws, point, copy_ok, e2_match, n_models, worke
     lines.append(f"Данные: только обучающая часть — {len(df)} размеченных сигналов на {df['target_id'].nunique()} звёздах (CONFIRMED {int(y.sum())}, FALSE POSITIVE {int(len(y) - y.sum())}), {len(cols)} признаков compute_feature_columns(df, exclude_coverage=True). Валидационная, калибровочная и тестовая части не открывались. Протокол — как в E2: внешняя StratifiedGroupKFold(5) по звёздам, 5 повторов (seed 42–46), одни и те же разбиения для всех вариантов. Модели и их число одинаковы во всех вариантах: fit_bootstrap_ensemble из 3_demo_pipeline.py ({n_models} моделей XGBoost, n_estimators=60, max_depth=4, learning_rate=0.08, scale_pos_weight = отношение классов, бутстреп по звёздам, seed повтора); меняется только предобработка. Подбора гиперпараметров у ансамбля нет, поэтому внутренний цикл вложенной проверки пуст.\n\n")
     lines.append(f"Точечная оценка — метрика по предсказаниям, усреднённым по 5 повторам; в скобках 95% бутстреп-интервал по звёздам (1000 повторов). Разности с вариантом (а) — парный бутстреп: одни и те же выборки звёзд для обоих вариантов. Охват C: принимаются ceil(C·n) сигналов с наибольшей max(p, 1−p), класс по порогу 0,5.\n\n")
     lines.append(f"Предобработка (а) переписана в experiments/e34_preproc_check.py точной копией get_ml_pipeline из 3_demo_pipeline.py (SimpleImputer(median) → FunctionTransformer(log1p(max(x, 0))) → RobustScaler); совпадение преобразованных матриц на обучающей части с get_ml_pipeline побитово: {'да' if copy_ok else 'НЕТ'}. Внекорзинные предсказания варианта (а) совпадают с предсказаниями ансамбля в e2_oof_predictions.csv (все 5 повторов, максимум |разности| {ec.fmt_num(e2_match, 2) if e2_match >= 1e-6 else '< 10⁻⁶'}).\n\n")
-    keys = VARIANTS + [REF_LGBM]
-    names = dict(NAMES, **{REF_LGBM: REF_NAME})
+    keys = VARIANTS + [REF_SELECTED]
+    names = dict(NAMES, **{REF_SELECTED: REF_NAME})
     rows = []
     for k in keys:
         row = {'Вариант': names[k]}
@@ -213,7 +214,7 @@ def main(argv=None):
     ref = e2_reference(args.split_dir, df)
     e2_match = max(float(np.max(np.abs(p['a'][s] - ref['xgb_ens'][s]))) for s in e2.REPEAT_SEEDS)
     avg = {v: np.mean([p[v][s] for s in e2.REPEAT_SEEDS], axis=0) for v in VARIANTS}
-    avg[REF_LGBM] = np.mean([ref['lgbm'][s] for s in e2.REPEAT_SEEDS], axis=0)
+    avg[REF_SELECTED] = np.mean([ref[cm.SELECTED_FAMILY][s] for s in e2.REPEAT_SEEDS], axis=0)
     tb = np.arange(len(y))
     point = {k: ec.all_metrics(y, avg[k], tb) for k in avg}
     draws = ec.bootstrap_metrics(y, {k: [avg[k]] for k in avg}, groups, n_boot=args.n_boot, seed=ec.SEED)

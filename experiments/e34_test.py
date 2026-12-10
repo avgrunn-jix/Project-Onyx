@@ -30,7 +30,7 @@ FLAG_VARIANTS = ['A0', 'A5', 'A7']
 TRANSIT_BINS = [(3, 9), (10, 29), (30, None)]
 MIN_GROUP = 20
 MIN_SHARE_GROUP = 5
-BASELINE_ORDER = ['majority', 'single_feature', 'lr4', 'xgb_ens', 'lgbm_single']
+BASELINE_ORDER = ['majority', 'single_feature', 'lr4', 'xgb_ens', 'single_selected']
 GUARD_CODE_FILES = ['e34_common.py', 'e34_test.py']
 
 
@@ -528,7 +528,7 @@ def main(argv=None):
 def e4_table(frozen, vp, y, g, tb, draws, label):
     tag = f" ({label})" if label else ''
     lines = [ec.heading(1, 'Таблица E4. Абляции на тестовой части' + tag)]
-    lines.append(f"Каждый вариант заморожен до теста: подбор гиперпараметров LightGBM на обучающей части, бэггинг {cm.N_BAG} моделей по звёздам на «обучение + валидация», пороги по основной цели (а) на калибровочной части. Тест: {len(y)} сигналов, {len(set(g))} звёзд. Risk и AURC — ранжирование max(p̂, 1−p̂). В скобках 95% бутстреп по звёздам; разности «вариант минус A0» — парный бутстреп (одни и те же {len(draws)} выборок звёзд для всех вариантов).\n\n")
+    lines.append(f"Каждый вариант заморожен до теста: подбор гиперпараметров {cm.SELECTED_FAMILY_NAME} (семейство, выбранное в E2) на обучающей части, бэггинг {cm.N_BAG} моделей по звёздам на «обучение + валидация», пороги по основной цели (а) на калибровочной части. Тест: {len(y)} сигналов, {len(set(g))} звёзд. Risk и AURC — ранжирование max(p̂, 1−p̂). В скобках 95% бутстреп по звёздам; разности «вариант минус A0» — парный бутстреп (одни и те же {len(draws)} выборок звёзд для всех вариантов).\n\n")
     pA = vp['A0'][0]
     rows, drows = [], []
     out = {}
@@ -612,7 +612,7 @@ def flags_section(frozen, vp, df_te, split, features, y):
     for _, r in nof.iterrows():
         sid = r['signal_id']
         prt = part.get(r['target_id'], '')
-        e2_l = oof[(oof['signal_id'] == sid) & (oof['model'] == 'lgbm')]['p_avg']
+        e2_l = oof[(oof['signal_id'] == sid) & (oof['model'] == cm.SELECTED_FAMILY)]['p_avg']
         e2_x = oof[(oof['signal_id'] == sid) & (oof['model'] == 'xgb_ens')]['p_avg']
         test_txt = '—'
         if sid in pos:
@@ -620,7 +620,7 @@ def flags_section(frozen, vp, df_te, split, features, y):
             th = th_from_json(frozen['variants']['A0']['thresholds']['a'])
             verd = cm.verdicts(vp['A0'][0][i:i + 1], vp['A0'][1][i:i + 1], th['t_plus'], th['t_minus'], th['s0'])[0] if th['reachable'] else 'нет порогов'
             test_txt = f"p̂ = {pct(vp['A0'][0][i])}, s = {pct(vp['A0'][1][i])}, вердикт {verd}"
-        nrows.append({'signal_id': sid, 'target_id': r['target_id'], 'Часть': prt, 'p̂ E2 LightGBM (внекорзинная, среднее по 5 повторам)': pct(float(e2_l.iloc[0])) if len(e2_l) else 'нет (звезда не в обучающей части)',
+        nrows.append({'signal_id': sid, 'target_id': r['target_id'], 'Часть': prt, f"p̂ E2 {cm.SELECTED_FAMILY_NAME}, одиночная модель (внекорзинная, среднее по 5 повторам)": pct(float(e2_l.iloc[0])) if len(e2_l) else 'нет (звезда не в обучающей части)',
                       'p̂ E2 ансамбль XGBoost': pct(float(e2_x.iloc[0])) if len(e2_x) else 'нет', 'A0 на тесте': test_txt})
         out['unflagged'].append(nrows[-1])
     if nrows:

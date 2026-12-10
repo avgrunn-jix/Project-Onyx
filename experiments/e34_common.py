@@ -25,6 +25,13 @@ SEED = ec.SEED
 N_BAG = 20
 N_BOOT = 1000
 
+SELECTED_FAMILY = 'xgb'
+FAMILY_TITLES = {'xgb': 'XGBoost', 'lgbm': 'LightGBM', 'rf': 'Random Forest'}
+SELECTED_FAMILY_NAME = FAMILY_TITLES[SELECTED_FAMILY]
+BAGGED_FAMILIES = tuple(FAMILY_TITLES)
+E2_SUMMARY_FILE = 'e2_summary.json'
+E2_CHOICE_KEY = 'chosen'
+
 T_PLUS_GRID = tuple(round(0.50 + 0.05 * i, 2) for i in range(10))
 T_MINUS_GRID = tuple(round(0.50 - 0.05 * i, 2) for i in range(10))
 S0_GRID = (0.05, 0.10, 0.15, 0.20, 0.30, math.inf)
@@ -132,12 +139,21 @@ def class_majority(y):
     return 1 if y.mean() > 0.5 else 0
 
 
-class BaggedLGBM:
-    def __init__(self, params, seed=SEED, n_models=N_BAG, n_jobs=1):
+def family_estimator(family, params, seed):
+    import e2_compare as e2
+    if family not in BAGGED_FAMILIES:
+        raise ValueError(f"star bagging supports only tree families {BAGGED_FAMILIES}, got {family!r}")
+    return e2.build_estimator(family, params, seed).named_steps['m']
+
+
+class BaggedModel:
+    def __init__(self, family, params, seed=SEED, n_models=N_BAG):
+        if family not in BAGGED_FAMILIES:
+            raise ValueError(f"star bagging supports only tree families {BAGGED_FAMILIES}, got {family!r}")
+        self.family = family
         self.params = dict(params)
         self.seed = int(seed)
         self.n_models = int(n_models)
-        self.n_jobs = int(n_jobs)
 
     def bags(self, y, groups):
         y = np.asarray(y).astype(int)
@@ -155,14 +171,13 @@ class BaggedLGBM:
         return out
 
     def fit(self, X, y, groups):
-        from lightgbm import LGBMClassifier
         y = np.asarray(y).astype(int)
         self.imputer = SimpleImputer(strategy='median').fit(X)
         Xi = self.imputer.transform(X)
         self.models = []
         self.bag_stars = []
         for idx, stars, rs in self.bags(y, groups):
-            m = LGBMClassifier(random_state=rs, n_jobs=self.n_jobs, subsample_freq=1, verbose=-1, **self.params)
+            m = family_estimator(self.family, self.params, rs)
             m.fit(Xi[idx], y[idx])
             self.models.append(m)
             self.bag_stars.append(sorted(set(str(s) for s in stars)))
@@ -175,6 +190,13 @@ class BaggedLGBM:
     def predict_all(self, X):
         preds = self.predict_members(X)
         return preds.mean(axis=0), preds.std(axis=0)
+
+
+class BaggedLGBM(BaggedModel):
+    family = 'lgbm'
+
+    def __init__(self, params, seed=SEED, n_models=N_BAG):
+        super().__init__('lgbm', params, seed, n_models)
 
 
 class SingleFeatureBaseline:
