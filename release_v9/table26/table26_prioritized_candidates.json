@@ -1,7 +1,7 @@
 {
   "table": 26,
-  "title": "Приоритизированные KOI-CANDIDATE сигналы (v9, A0)",
-  "description": "Приоритизированные сигналы KOI-CANDIDATE с вердиктом CANDIDATE замороженной системы A0 (бэггинг XGBoost по звёздам, 20 моделей). Это не подтверждённые планеты: у сигналов нет истинных меток.",
+  "title": "Prioritised KOI-CANDIDATE signals (v9, A0)",
+  "description": "Prioritised KOI-CANDIDATE signals with verdict CANDIDATE from the frozen system A0 (star-bagged XGBoost, 20 models). These are not confirmed planets: the signals carry no ground-truth labels.",
   "n_rows": 36,
   "pipeline_version": "v9",
   "pipeline_version_full": "9|quick=0|flatten_days=3|max_signals=4",

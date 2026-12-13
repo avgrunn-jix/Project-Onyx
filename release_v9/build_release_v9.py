@@ -130,10 +130,10 @@ def build_table26(src, out: Path) -> pd.DataFrame:
     write_csv(t26, out / 'table26_prioritized_candidates.csv', float_fmt='%.6f')
     write_json(out / 'table26_prioritized_candidates.json', {
         'table': 26,
-        'title': 'Приоритизированные KOI-CANDIDATE сигналы (v9, A0)',
-        'description': ('Приоритизированные сигналы KOI-CANDIDATE с вердиктом CANDIDATE '
-                        'замороженной системы A0 (бэггинг XGBoost по звёздам, 20 моделей). '
-                        'Это не подтверждённые планеты: у сигналов нет истинных меток.'),
+        'title': 'Prioritised KOI-CANDIDATE signals (v9, A0)',
+        'description': ('Prioritised KOI-CANDIDATE signals with verdict CANDIDATE from the '
+                        'frozen system A0 (star-bagged XGBoost, 20 models). '
+                        'These are not confirmed planets: the signals carry no ground-truth labels.'),
         'n_rows': int(len(t26)),
         'pipeline_version': 'v9',
         'pipeline_version_full': PIPELINE_VERSION,
@@ -149,136 +149,137 @@ def build_table26(src, out: Path) -> pd.DataFrame:
     return t26
 
 
-TABLE26_README = """# Таблица 26. Приоритизированные KOI-CANDIDATE сигналы (v9)
+TABLE26_README = """# Table 26. Prioritised KOI-CANDIDATE signals (v9)
 
-Источник: `experiments_v9/e3_e4/candidate_verdicts.csv` прогона v9 (коммит `04eaf3a`,
-конвейер `{pv}`). Система: замороженная `A0` — бэггинг XGBoost по звёздам (20 моделей,
-38 признаков, импутация медианой), пороги цели (а) `t+ = {tp}, t- = {tm}, s0 = {s0}`.
+Source: `experiments_v9/e3_e4/candidate_verdicts.csv` of the v9 run (commit `04eaf3a`,
+pipeline `{pv}`). System: frozen `A0` — star-bagged XGBoost (20 models, 38 features,
+median imputation), objective (a) thresholds `t+ = {tp}, t- = {tm}, s0 = {s0}`.
 
-> **Оговорка.** Это приоритизированные сигналы KOI-CANDIDATE для дальнейшей проверки,
-> а не подтверждённые планеты. У сигналов нет истинных меток (диспозиция KOI — CANDIDATE),
-> поэтому `p_hat` — это вероятность класса CONFIRMED по модели, а не измеренная точность.
-> В обучении, калибровке, выборе порогов и метриках эти сигналы не участвовали.
+> **Caveat.** These are prioritised KOI-CANDIDATE signals for further follow-up rather
+> than confirmed planets. The signals carry no ground-truth labels (KOI disposition —
+> CANDIDATE), so `p_hat` is the model probability of the CONFIRMED class, not a measured
+> accuracy. These signals took no part in training, calibration, threshold selection, or
+> metric computation.
 
-## Колонки
+## Columns
 
-| Колонка | Тип | Описание |
+| Column | Type | Description |
 |---|---|---|
-| `rank` | int | Место в приоритетном списке (1 — самый приоритетный). |
-| `signal_id` | str | Идентификатор сигнала в конвейере Onyx: `<KIC>_<индекс сигнала у звезды>`. |
-| `kic` | int | Номер звезды Kepler (KIC). У 36 сигналов — {nkic} различных звёзд. |
-| `period_d` | float | Период сигнала по BLS, сутки. |
-| `p_hat` | float | Среднее по 20 моделям бэггинга значение p(CONFIRMED). |
-| `s` | float | Стандартное отклонение `p_hat` между 20 моделями (ddof = 0), мера неустойчивости. |
-| `verdict` | str | Вердикт A0 по цели (а); в этом файле всегда `CANDIDATE` (p̂ ≥ t+ и s ≤ s0). |
-| `pipeline_version` | str | Версия конвейера: `v9`. |
-| `commit` | str | Коммит, на котором заморожена система: `04eaf3a`. |
+| `rank` | int | Position in the priority list (1 — highest priority). |
+| `signal_id` | str | Signal identifier in the Onyx pipeline: `<KIC>_<signal index of the star>`. |
+| `kic` | int | Kepler star number (KIC). The 36 signals belong to {nkic} distinct stars. |
+| `period_d` | float | BLS period of the signal, days. |
+| `p_hat` | float | Mean over the 20 bagged models of p(CONFIRMED). |
+| `s` | float | Standard deviation of `p_hat` across the 20 models (ddof = 0), a measure of instability. |
+| `verdict` | str | A0 verdict for objective (a); in this file always `CANDIDATE` (p̂ ≥ t+ and s ≤ s0). |
+| `pipeline_version` | str | Pipeline version: `v9`. |
+| `commit` | str | Commit at which the system was frozen: `04eaf3a`. |
 
-## Порядок строк
+## Row order
 
-Сортировка: `p_hat` по убыванию, при равенстве — `s` по возрастанию, затем `kic` и
-`signal_id`. Набор строк совпадает с подмножеством `вердикт_a == CANDIDATE` файла
-`candidate_verdicts.csv` (36 сигналов; сверено с распределением в `candidate_verdicts.md`:
-CANDIDATE 36 / FALSE 10 / REVIEW 72 из 118 сигналов).
+Sorting: `p_hat` descending, ties broken by `s` ascending, then `kic` and `signal_id`.
+The set of rows equals the subset of `candidate_verdicts.csv` whose source verdict column
+(`verdict`) equals `CANDIDATE` (36 signals; cross-checked against the distribution in
+`candidate_verdicts.md`: CANDIDATE 36 / FALSE 10 / REVIEW 72 out of 118 signals).
 
-## Распределение по частям разбиения звезды
+## Distribution across parts of the stellar split
 
-| Часть | CANDIDATE |
+| Part | CANDIDATE |
 |---|---|
-| валидация | 6 |
-| калибровка | 3 |
-| обучение | 21 |
-| тест | 6 |
+| val | 6 |
+| calib | 3 |
+| train | 21 |
+| test | 6 |
 
-## Файлы
+## Files
 
-- `table26_prioritized_candidates.csv` — машиночитаемая таблица (36 строк).
-- `table26_prioritized_candidates.json` — те же строки плюс метаданные (пороги, коммит, порядок).
+- `table26_prioritized_candidates.csv` — machine-readable table (36 rows).
+- `table26_prioritized_candidates.json` — the same rows plus metadata (thresholds, commit, ordering).
 """
 
 
 # ---------------------------------------------------------------- step 2: benchmark
 
 FEATURE_UNITS = {
-    'bls_period_d': ('float', 'дни', 'Период BLS'),
-    'bls_duration_d': ('float', 'дни', 'Длительность транзита BLS'),
-    'bls_depth_ppm': ('float', 'ppm', 'Глубина транзита BLS'),
-    'bls_depth_snr': ('float', 'безразмерная', 'Отношение сигнал/шум глубины'),
-    'bls_power_peak': ('float', 'безразмерная', 'Мощность BLS в пике'),
-    'bls_sde': ('float', 'безразмерная (σ)', 'SDE после вычитания скользящей медианы'),
-    'transit_count': ('int', 'штук', 'Число транзитов в окне поиска'),
-    'n_transits_observed': ('int', 'штук', 'Число наблюдённых транзитов'),
-    'single_event_fraction': ('float', 'доля 0–1', 'Доля одиночных событий'),
-    'dur_at_grid_edge': ('int', 'флаг 0/1', 'Длительность на краю сетки'),
-    'duty_cycle': ('float', 'доля 0–1', 'Скважность: bls_duration_d / bls_period_d'),
-    'odd_even_depth_diff_ppm': ('float', 'ppm', 'Разность глубин чётных и нечётных транзитов'),
-    'odd_even_z': ('float', 'безразмерная (σ)', 'Значимость различия чёт/нечёт'),
-    'secondary_depth_ppm': ('float', 'ppm', 'Глубина вторичного затмения'),
-    'secondary_z': ('float', 'безразмерная (σ)', 'Значимость вторичного затмения'),
-    'secondary_phase': ('float', 'фаза 0–1', 'Фаза вторичного затмения'),
-    'implied_radius_rjup': ('float', 'R_Jup', 'Радиус по глубине и радиусу звезды'),
-    'duration_ratio': ('float', 'безразмерная', 'Отношение длительности к ожидаемой'),
-    'harmonic_power_ratio': ('float', 'безразмерная', 'Отношение мощности на гармонике'),
-    'shape_v_u_ratio': ('float', 'безразмерная', 'Отношение глубины в центре и на краю'),
-    'in_transit_scatter_ppm': ('float', 'ppm', 'Разброс точек внутри транзита'),
-    'depth_scatter_ppm': ('float', 'ppm', 'Разброс оценок глубины'),
-    'flux_std_ppm': ('float', 'ppm', 'СКО сглаженного ряда'),
-    'flux_mad_ppm': ('float', 'ppm', 'MAD сглаженного ряда'),
-    'flux_skew': ('float', 'безразмерная', 'Асимметрия ряда'),
-    'flux_kurtosis': ('float', 'безразмерная', 'Эксцесс ряда'),
-    'cdpp_ppm': ('float', 'ppm', 'CDPP (шум на 6.5 ч)'),
-    'pointwise_scatter_ppm': ('float', 'ppm', 'Точечный разброс вне транзитов'),
-    'autocorr_max': ('float', 'безразмерная', 'Максимум автокорреляции'),
-    'ls_peak_power': ('float', 'безразмерная', 'Пик Ломба–Скаргла'),
-    'gap_fraction': ('float', 'доля 0–1', 'Доля пропусков в ряду'),
-    'star_teff': ('float', 'K', 'Эффективная температура звезды'),
-    'star_radius': ('float', 'R_Sun', 'Радиус звезды'),
-    'star_logg': ('float', 'dex (log10 cgs)', 'Поверхностная гравитация звезды'),
-    'centroid_shift_col_sigma': ('float', 'σ', 'Сдвиг центроида по столбцу'),
-    'centroid_shift_row_sigma': ('float', 'σ', 'Сдвиг центроида по строке'),
-    'centroid_shift_total_sigma': ('float', 'σ', 'Полный сдвиг центроида'),
-    'centroid_shift_total_arcsec': ('float', 'arcsec', 'Полный сдвиг центроида в угловых секундах'),
+    'bls_period_d': ('float', 'days', 'BLS period'),
+    'bls_duration_d': ('float', 'days', 'BLS transit duration'),
+    'bls_depth_ppm': ('float', 'ppm', 'BLS transit depth'),
+    'bls_depth_snr': ('float', 'dimensionless', 'Depth signal-to-noise ratio'),
+    'bls_power_peak': ('float', 'dimensionless', 'BLS power at the peak'),
+    'bls_sde': ('float', 'dimensionless (σ)', 'SDE after subtraction of the running median'),
+    'transit_count': ('int', 'count', 'Number of transits in the search window'),
+    'n_transits_observed': ('int', 'count', 'Number of observed transits'),
+    'single_event_fraction': ('float', 'fraction 0–1', 'Fraction of single events'),
+    'dur_at_grid_edge': ('int', 'flag 0/1', 'Duration at the edge of the grid'),
+    'duty_cycle': ('float', 'fraction 0–1', 'Duty cycle: bls_duration_d / bls_period_d'),
+    'odd_even_depth_diff_ppm': ('float', 'ppm', 'Depth difference between odd and even transits'),
+    'odd_even_z': ('float', 'dimensionless (σ)', 'Significance of the odd/even difference'),
+    'secondary_depth_ppm': ('float', 'ppm', 'Secondary eclipse depth'),
+    'secondary_z': ('float', 'dimensionless (σ)', 'Significance of the secondary eclipse'),
+    'secondary_phase': ('float', 'phase 0–1', 'Phase of the secondary eclipse'),
+    'implied_radius_rjup': ('float', 'R_Jup', 'Radius from the depth and the stellar radius'),
+    'duration_ratio': ('float', 'dimensionless', 'Ratio of the duration to the expected one'),
+    'harmonic_power_ratio': ('float', 'dimensionless', 'Ratio of the power at the harmonic'),
+    'shape_v_u_ratio': ('float', 'dimensionless', 'Ratio of the depth at the centre to the edge'),
+    'in_transit_scatter_ppm': ('float', 'ppm', 'Scatter of points inside the transit'),
+    'depth_scatter_ppm': ('float', 'ppm', 'Scatter of the depth estimates'),
+    'flux_std_ppm': ('float', 'ppm', 'Standard deviation of the smoothed series'),
+    'flux_mad_ppm': ('float', 'ppm', 'MAD of the smoothed series'),
+    'flux_skew': ('float', 'dimensionless', 'Skewness of the series'),
+    'flux_kurtosis': ('float', 'dimensionless', 'Kurtosis of the series'),
+    'cdpp_ppm': ('float', 'ppm', 'CDPP (noise on a 6.5 h timescale)'),
+    'pointwise_scatter_ppm': ('float', 'ppm', 'Point-to-point scatter outside transits'),
+    'autocorr_max': ('float', 'dimensionless', 'Maximum autocorrelation'),
+    'ls_peak_power': ('float', 'dimensionless', 'Lomb–Scargle peak power'),
+    'gap_fraction': ('float', 'fraction 0–1', 'Fraction of gaps in the series'),
+    'star_teff': ('float', 'K', 'Effective temperature of the star'),
+    'star_radius': ('float', 'R_Sun', 'Radius of the star'),
+    'star_logg': ('float', 'dex (log10 cgs)', 'Surface gravity of the star'),
+    'centroid_shift_col_sigma': ('float', 'σ', 'Centroid shift along the column'),
+    'centroid_shift_row_sigma': ('float', 'σ', 'Centroid shift along the row'),
+    'centroid_shift_total_sigma': ('float', 'σ', 'Total centroid shift'),
+    'centroid_shift_total_arcsec': ('float', 'arcsec', 'Total centroid shift in arcseconds'),
 }
 
 FEATURE_GROUP = {
-    'bls_period_d': 'G1 Периодограмма и глубина',
-    'bls_duration_d': 'G1 Периодограмма и глубина',
-    'bls_depth_ppm': 'G1 Периодограмма и глубина',
-    'bls_depth_snr': 'G1 Периодограмма и глубина',
-    'bls_power_peak': 'G1 Периодограмма и глубина',
-    'bls_sde': 'G1 Периодограмма и глубина',
-    'transit_count': 'G2 Морфология и геометрия',
-    'n_transits_observed': 'G2 Морфология и геометрия',
-    'single_event_fraction': 'G2 Морфология и геометрия',
-    'dur_at_grid_edge': 'G2 Морфология и геометрия',
-    'duty_cycle': 'G2 Морфология и геометрия',
-    'gap_fraction': 'G2 Морфология и геометрия',
-    'shape_v_u_ratio': 'G2 Морфология и геометрия',
-    'in_transit_scatter_ppm': 'G2 Морфология и геометрия',
-    'depth_scatter_ppm': 'G2 Морфология и геометрия',
-    'odd_even_depth_diff_ppm': 'G3 Диагностики ложных срабатываний',
-    'odd_even_z': 'G3 Диагностики ложных срабатываний',
-    'secondary_depth_ppm': 'G3 Диагностики ложных срабатываний',
-    'secondary_z': 'G3 Диагностики ложных срабатываний',
-    'secondary_phase': 'G3 Диагностики ложных срабатываний',
-    'centroid_shift_col_sigma': 'G3 Диагностики ложных срабатываний',
-    'centroid_shift_row_sigma': 'G3 Диагностики ложных срабатываний',
-    'centroid_shift_total_sigma': 'G3 Диагностики ложных срабатываний',
-    'centroid_shift_total_arcsec': 'G3 Диагностики ложных срабатываний',
-    'implied_radius_rjup': 'G4 Физика сигнала и звезды',
-    'duration_ratio': 'G4 Физика сигнала и звезды',
-    'harmonic_power_ratio': 'G4 Физика сигнала и звезды',
-    'star_teff': 'G4 Физика сигнала и звезды',
-    'star_radius': 'G4 Физика сигнала и звезды',
-    'star_logg': 'G4 Физика сигнала и звезды',
-    'flux_std_ppm': 'G5 Шум и переменность',
-    'flux_mad_ppm': 'G5 Шум и переменность',
-    'flux_skew': 'G5 Шум и переменность',
-    'flux_kurtosis': 'G5 Шум и переменность',
-    'cdpp_ppm': 'G5 Шум и переменность',
-    'pointwise_scatter_ppm': 'G5 Шум и переменность',
-    'autocorr_max': 'G5 Шум и переменность',
-    'ls_peak_power': 'G5 Шум и переменность',
+    'bls_period_d': 'G1 Periodogram and depth',
+    'bls_duration_d': 'G1 Periodogram and depth',
+    'bls_depth_ppm': 'G1 Periodogram and depth',
+    'bls_depth_snr': 'G1 Periodogram and depth',
+    'bls_power_peak': 'G1 Periodogram and depth',
+    'bls_sde': 'G1 Periodogram and depth',
+    'transit_count': 'G2 Morphology and geometry',
+    'n_transits_observed': 'G2 Morphology and geometry',
+    'single_event_fraction': 'G2 Morphology and geometry',
+    'dur_at_grid_edge': 'G2 Morphology and geometry',
+    'duty_cycle': 'G2 Morphology and geometry',
+    'gap_fraction': 'G2 Morphology and geometry',
+    'shape_v_u_ratio': 'G2 Morphology and geometry',
+    'in_transit_scatter_ppm': 'G2 Morphology and geometry',
+    'depth_scatter_ppm': 'G2 Morphology and geometry',
+    'odd_even_depth_diff_ppm': 'G3 False-positive diagnostics',
+    'odd_even_z': 'G3 False-positive diagnostics',
+    'secondary_depth_ppm': 'G3 False-positive diagnostics',
+    'secondary_z': 'G3 False-positive diagnostics',
+    'secondary_phase': 'G3 False-positive diagnostics',
+    'centroid_shift_col_sigma': 'G3 False-positive diagnostics',
+    'centroid_shift_row_sigma': 'G3 False-positive diagnostics',
+    'centroid_shift_total_sigma': 'G3 False-positive diagnostics',
+    'centroid_shift_total_arcsec': 'G3 False-positive diagnostics',
+    'implied_radius_rjup': 'G4 Signal and stellar physics',
+    'duration_ratio': 'G4 Signal and stellar physics',
+    'harmonic_power_ratio': 'G4 Signal and stellar physics',
+    'star_teff': 'G4 Signal and stellar physics',
+    'star_radius': 'G4 Signal and stellar physics',
+    'star_logg': 'G4 Signal and stellar physics',
+    'flux_std_ppm': 'G5 Noise and variability',
+    'flux_mad_ppm': 'G5 Noise and variability',
+    'flux_skew': 'G5 Noise and variability',
+    'flux_kurtosis': 'G5 Noise and variability',
+    'cdpp_ppm': 'G5 Noise and variability',
+    'pointwise_scatter_ppm': 'G5 Noise and variability',
+    'autocorr_max': 'G5 Noise and variability',
+    'ls_peak_power': 'G5 Noise and variability',
 }
 
 
@@ -325,7 +326,7 @@ def build_benchmark(src, out: Path):
                                             'koi_fpflag_co', 'koi_fpflag_ec']
     merged = meta.merge(feats[feat_cols], on='signal_id', how='left', validate='one_to_one')
     assert len(merged) == 555, len(merged)
-    assert merged[features].notna().all(axis=None) or True  # NaN допустимы, см. README
+    assert merged[features].notna().all(axis=None) or True  # NaN values are allowed, see README
 
     bench = merged[['signal_id', 'kic', 'ephemeris_cluster_id', 'split', 'label', 'y'] + features
                    + ['koi_fpflag_nt', 'koi_fpflag_ss', 'koi_fpflag_co', 'koi_fpflag_ec']].copy()
@@ -378,23 +379,23 @@ def build_benchmark(src, out: Path):
 
     dd = []
     dd.append({'column': 'signal_id', 'dtype': 'str', 'units': '—',
-               'group': 'Идентификация', 'in_38_features': 'no', 'excluded_in_ablations': '',
-               'note': 'Идентификатор сигнала: <KIC>_<индекс сигнала у звезды>'})
+               'group': 'Identification', 'in_38_features': 'no', 'excluded_in_ablations': '',
+               'note': 'Signal identifier: <KIC>_<signal index of the star>'})
     dd.append({'column': 'kic', 'dtype': 'int', 'units': '—',
-               'group': 'Идентификация', 'in_38_features': 'no', 'excluded_in_ablations': '',
-               'note': 'Номер звезды Kepler; единица группировки разбиения (звезда целиком в одной части)'})
+               'group': 'Identification', 'in_38_features': 'no', 'excluded_in_ablations': '',
+               'note': 'Kepler star number; the grouping unit of the split (a star falls entirely into one part)'})
     dd.append({'column': 'ephemeris_cluster_id', 'dtype': 'int (nullable)', 'units': '—',
-               'group': 'Идентификация', 'in_38_features': 'no', 'excluded_in_ablations': '',
-               'note': 'Номер кластера общих эфемерид E1 (13 кластеров, 50 звёзд); пусто, если звезда вне кластера'})
+               'group': 'Identification', 'in_38_features': 'no', 'excluded_in_ablations': '',
+               'note': 'E1 shared-ephemeris cluster number (13 clusters, 50 stars); empty if the star is outside any cluster'})
     dd.append({'column': 'split', 'dtype': 'str', 'units': '—',
-               'group': 'Разметка', 'in_38_features': 'no', 'excluded_in_ablations': '',
-               'note': 'train / val / calib / test; доли 50/15/15/20 % по звёздам с размеченными сигналами'})
+               'group': 'Labels', 'in_38_features': 'no', 'excluded_in_ablations': '',
+               'note': 'train / val / calib / test; fractions 50/15/15/20 % over stars with labelled signals'})
     dd.append({'column': 'label', 'dtype': 'str', 'units': '—',
-               'group': 'Разметка', 'in_38_features': 'no', 'excluded_in_ablations': '',
-               'note': 'CONFIRMED или FALSE POSITIVE (диспозиция KOI)'})
+               'group': 'Labels', 'in_38_features': 'no', 'excluded_in_ablations': '',
+               'note': 'CONFIRMED or FALSE POSITIVE (KOI disposition)'})
     dd.append({'column': 'y', 'dtype': 'int', 'units': '—',
-               'group': 'Разметка', 'in_38_features': 'no', 'excluded_in_ablations': '',
-               'note': '1 для CONFIRMED, 0 для FALSE POSITIVE'})
+               'group': 'Labels', 'in_38_features': 'no', 'excluded_in_ablations': '',
+               'note': '1 for CONFIRMED, 0 for FALSE POSITIVE'})
     for c in features:
         dtype, units, note = FEATURE_UNITS[c]
         dd.append({'column': c, 'dtype': dtype, 'units': units, 'group': FEATURE_GROUP[c],
@@ -403,13 +404,13 @@ def build_benchmark(src, out: Path):
                    'note': note})
     for c in ('catalog_koi_fpflag_nt', 'catalog_koi_fpflag_ss',
               'catalog_koi_fpflag_co', 'catalog_koi_fpflag_ec'):
-        dd.append({'column': c, 'dtype': 'int', 'units': 'флаг 0/1',
-                   'group': 'Метаданные каталога (не признак модели)',
+        dd.append({'column': c, 'dtype': 'int', 'units': 'flag 0/1',
+                   'group': 'Catalogue metadata (not a model feature)',
                    'in_38_features': 'no', 'excluded_in_ablations': '',
-                   'note': ('Флаг каталога KOI (' + c.replace('catalog_koi_fpflag_', '') + '). '
-                            'В 38 признаков модели НЕ входит: onyx_features.is_koi_column '
-                            'отбрасывает все столбцы koi_*, поэтому утечки правил каталога нет. '
-                            'Хранится только для анализа ошибок.')})
+                   'note': ('KOI catalogue flag (' + c.replace('catalog_koi_fpflag_', '') + '). '
+                            'NOT part of the 38 model features: onyx_features.is_koi_column '
+                            'discards all koi_* columns, so there is no leakage of catalogue rules. '
+                            'Kept for error analysis only.')})
     write_csv(pd.DataFrame(dd), out / 'data_dictionary.csv')
 
     return bench, splits_df, clusters
@@ -417,33 +418,33 @@ def build_benchmark(src, out: Path):
 
 BENCH_README = """# Onyx Kepler benchmark v9
 
-Готовый benchmark-набор для бинарной классификации транзитных сигналов Kepler по версии
-конвейера **v9** (`PIPELINE_VERSION = {pv}`, коммит `{commit}`).
+A ready-to-use benchmark set for binary classification of Kepler transit signals from
+pipeline version **v9** (`PIPELINE_VERSION = {pv}`, commit `{commit}`).
 
-- **555 размеченных сигналов** (CONFIRMED {npos} / FALSE POSITIVE {nneg}) на {nstars} звёздах KIC.
-- **38 входных признаков** модели `A0` (`onyx_features.compute_feature_columns(df, exclude_coverage=True)`).
-- Разбиение по звёздам `train / val / calib / test` = 274 / 82 / 80 / 119 сигналов,
-  пересечение KIC между частями **отсутствует** (звезда целиком в одной части).
-- {ncl} кластеров общих эфемерид (50 звёзд) целиком лежат в одной части.
-- 4 столбца `catalog_koi_fpflag_*` — метаданные каталога, **в признаки модели не входят**.
+- **555 labelled signals** (CONFIRMED {npos} / FALSE POSITIVE {nneg}) on {nstars} KIC stars.
+- **38 input features** of model `A0` (`onyx_features.compute_feature_columns(df, exclude_coverage=True)`).
+- Star-grouped split `train / val / calib / test` = 274 / 82 / 80 / 119 signals,
+  with **no** KIC overlap between parts (a star falls entirely into one part).
+- {ncl} shared-ephemeris clusters (50 stars) lie entirely within a single part.
+- The 4 `catalog_koi_fpflag_*` columns are catalogue metadata and **are not model features**.
 
-## Что исключено из набора
+## What is excluded from the set
 
-Из 3220 извлечённых сигналов в набор попали только `MATCHED` сигналы с диспозицией
-CONFIRMED или FALSE POSITIVE (555). Исключены: `UNMATCHED` (2451), `HARMONIC` (92),
-`KOI-CANDIDATE` (118) и 4 сигнала витринной системы Kepler-80 (KIC 4852528) — они не
-участвуют в обучении, калибровке и метриках.
+Of the 3220 extracted signals, only `MATCHED` signals with a CONFIRMED or FALSE POSITIVE
+disposition entered the set (555). Excluded: `UNMATCHED` (2451), `HARMONIC` (92),
+`KOI-CANDIDATE` (118), and the 4 signals of the showcase system Kepler-80 (KIC 4852528);
+they take no part in training, calibration, or metrics.
 
-## Файлы
+## Files
 
-| Файл | Содержимое |
+| File | Contents |
 |---|---|
-| `onyx_kepler_benchmark_v9.csv` | 555 сигналов × (6 + 38 + 4) колонок. |
-| `benchmark_splits.csv` | По одной строке на звезду KIC: часть, число сигналов, номер кластера эфемерид. |
-| `benchmark_ephemeris_clusters.csv` | 13 кластеров общих эфемерид E1: состав звёзд, часть, медианный период. |
-| `data_dictionary.csv` | Все колонки: тип, единицы, группа, входит ли в 38 признаков, в каких абляциях A1–A7 исключается. |
+| `onyx_kepler_benchmark_v9.csv` | 555 signals × (6 + 38 + 4) columns. |
+| `benchmark_splits.csv` | One row per KIC star: part, number of signals, ephemeris cluster number. |
+| `benchmark_ephemeris_clusters.csv` | The 13 E1 shared-ephemeris clusters: member stars, part, median period. |
+| `data_dictionary.csv` | All columns: type, units, group, whether the column is one of the 38 features, and in which A1–A7 ablations it is removed. |
 
-## Загрузка в pandas
+## Loading in pandas
 
 ```python
 import pandas as pd
@@ -456,37 +457,39 @@ assert len(features) == 38
 
 X, y = df[features], df['y']
 
-# 1) ни одна звезда не встречается более чем в одной части
+# 1) no star appears in more than one part
 parts = {{name: set(g['kic']) for name, g in df.groupby('split')}}
 names = sorted(parts)
 assert all(parts[a].isdisjoint(parts[b])
            for i, a in enumerate(names) for b in names[i + 1:])
 
-# 2) метаданные каталога не попадают в матрицу признаков
+# 2) catalogue metadata never reaches the feature matrix
 assert not any(c.startswith('catalog_') for c in features)
 ```
 
-## Правила использования
+## Usage rules
 
-- Разбиение **фиксировано**: `test` открывается один раз; подбор гиперпараметров и порогов
-  на `test` недопустим. Для собственных экспериментов используйте `train` / `val`, пороги
-  калибруйте на `calib`.
-- Группировка при кросс-валидации — **по `kic`** (StratifiedGroupKFold), иначе метрики завышаются.
-- `ephemeris_cluster_id` полезен как вторая группа: звёзды одного кластера не независимы.
+- The split is **fixed**: `test` is unlocked once; tuning hyperparameters or thresholds on
+  `test` is not permitted. For your own experiments use `train` / `val` and calibrate
+  thresholds on `calib`.
+- Cross-validation must be grouped **by `kic`** (StratifiedGroupKFold), otherwise the
+  metrics are inflated.
+- `ephemeris_cluster_id` is useful as a second grouping variable: stars of the same cluster
+  are not independent.
 
-## Происхождение
+## Provenance
 
-Набор собран скриптом `release_v9/build_release_v9.py` из артефактов прогона v9:
-`features_demo.csv` (извлечение, sha256 `{fsha}`), `e1_signal_registry.csv`,
+The set was assembled by `release_v9/build_release_v9.py` from the artefacts of the v9 run:
+`features_demo.csv` (extraction, sha256 `{fsha}`), `e1_signal_registry.csv`,
 `e1_split_stars.csv`, `split_calib_ids.csv`, `split_test_ids.csv`, `e1_provenance.json`.
-Полный конвейер воспроизведения — в `docs/REPRODUCIBILITY.md`.
+The full reproduction pipeline is described in `docs/REPRODUCIBILITY.md`.
 
-## Лицензия
+## Licence
 
-Данные распространяются по лицензии **CC-BY-4.0** (Creative Commons Attribution 4.0
-International), код проекта — по лицензии **MIT**. См. `LICENSE`.
+The data are distributed under the **CC-BY-4.0** licence (Creative Commons Attribution 4.0
+International) and the project code under the **MIT** licence. See `LICENSE`.
 
-При использовании ссылайтесь на `CITATION.cff` (Э.Р. Галяутдинов, М.Ю. Зарубин,
+When using this material, please cite `CITATION.cff` (E. R. Galyautdinov, M. Yu. Zarubin,
 Project-Onyx v9, https://github.com/avgrunn-jix/Project-Onyx).
 """
 
@@ -624,10 +627,10 @@ license:
   - CC-BY-4.0
 repository-code: "https://github.com/avgrunn-jix/Project-Onyx"
 authors:
-  - family-names: "Галяутдинов"
-    given-names: "Э.Р."
-  - family-names: "Зарубин"
-    given-names: "М.Ю."
+  - family-names: "Galyautdinov"
+    given-names: "E. R."
+  - family-names: "Zarubin"
+    given-names: "M. Yu."
 keywords:
   - exoplanets
   - transit detection
@@ -853,9 +856,9 @@ def final_checks(table26, bench, splits_df, src, zip_path: Path, tree: Path):
     n26 = len(table26)
     cond = n26 == 36
     ok &= cond
-    report.append(f'[{"PASS" if cond else "FAIL"}] Table 26: {n26} строк (ожидалось 36); '
-                  f'{table26["kic"].nunique()} различных KIC, '
-                  f'p_hat от {table26["p_hat"].min():.4f} до {table26["p_hat"].max():.4f}')
+    report.append(f'[{"PASS" if cond else "FAIL"}] Table 26: {n26} rows (expected 36); '
+                  f'{table26["kic"].nunique()} distinct KIC stars, '
+                  f'p_hat from {table26["p_hat"].min():.4f} to {table26["p_hat"].max():.4f}')
 
     # 2) benchmark
     n_bench = len(bench)
@@ -869,14 +872,14 @@ def final_checks(table26, bench, splits_df, src, zip_path: Path, tree: Path):
                 overlaps[f'{a}/{b}'] = len(inter)
     cond = (n_bench == 555) and not overlaps
     ok &= cond
-    report.append(f'[{"PASS" if cond else "FAIL"}] Benchmark: {n_bench} сигналов; '
-                  f'пересечения KIC между сплитами: {overlaps or "нет"}')
+    report.append(f'[{"PASS" if cond else "FAIL"}] Benchmark: {n_bench} signals; '
+                  f'KIC overlap between parts: {overlaps or "none"}')
     sizes = {k: len(v) for k, v in sorted(parts.items())}
     counts = bench['split'].value_counts().reindex(SPLIT_ORDER).to_dict()
-    report.append(f'        сигналов по сплитам: {counts}; звёзд KIC по сплитам: {sizes}; '
-                  f'всего {bench["kic"].nunique()} звёзд')
+    report.append(f'        signals per part: {counts}; KIC stars per part: {sizes}; '
+                  f'{bench["kic"].nunique()} stars in total')
     lab = bench['label'].value_counts().to_dict()
-    report.append(f'        метки: CONFIRMED {lab.get(LABEL_POS, 0)}, '
+    report.append(f'        labels: CONFIRMED {lab.get(LABEL_POS, 0)}, '
                   f'FALSE POSITIVE {lab.get(LABEL_NEG, 0)}; y == label: '
                   f'{bool(((bench["y"] == 1) == (bench["label"] == LABEL_POS)).all())}')
 
@@ -886,13 +889,13 @@ def final_checks(table26, bench, splits_df, src, zip_path: Path, tree: Path):
     catalog_cols = [c for c in bench.columns if c.startswith('catalog_')]
     cond = len(present) == 38 and not (set(catalog_cols) & set(feature_cols))
     ok &= cond
-    report.append(f'[{"PASS" if cond else "FAIL"}] Модельных признаков в benchmark: '
-                  f'{len(present)} из 38 (onyx_features.compute_feature_columns); '
-                  f'метаданные каталога вне признаков: {sorted(catalog_cols)}')
+    report.append(f'[{"PASS" if cond else "FAIL"}] Model features in the benchmark: '
+                  f'{len(present)} of 38 (onyx_features.compute_feature_columns); '
+                  f'catalogue metadata outside the features: {sorted(catalog_cols)}')
 
     # 4) v8 leftovers ------------------------------------------------------
-    # «599» ищется только как самостоятельное число: подстроки вида 4.599 или 5992210
-    # — это значения признаков и номера KIC, а не счётчик сигналов v8.
+    # "599" is searched for only as a standalone number: substrings such as 4.599 or 5992210
+    # are feature values and KIC numbers, not the v8 signal counter.
     standalone_599 = re.compile(r'(?<![\d.,])599(?![\d.,])')
     compare_files = {'e2_results.csv', 'e2_summary.json', 'e2_validation.json', 'e2_bins.md',
                      'table1.md', 'table2.md', 'table2b.md', 'E2_decision.md',
@@ -932,11 +935,11 @@ def final_checks(table26, bench, splits_df, src, zip_path: Path, tree: Path):
     lgbm_current = [h for h in lgbm_hits if not h[2]]
     cond = not v8_hits and not lgbm_current and not old_hashes
     ok &= cond
-    report.append(f'[{"PASS" if cond else "FAIL"}] Поиск v8-следов в новых файлах:')
-    report.append(f'        «599» как самостоятельное число: {len(v8_hits)}')
-    report.append(f'        «LightGBM»: {len(lgbm_hits)} вхождений, из них как текущее семейство '
-                  f'(без отсылки к v8 и вне таблиц сравнения E2): {len(lgbm_current)}')
-    report.append(f'        старые хеши коммитов (8417563 / 8b19287): {len(old_hashes)}')
+    report.append(f'[{"PASS" if cond else "FAIL"}] Search for v8 leftovers in the new files:')
+    report.append(f'        "599" as a standalone number: {len(v8_hits)}')
+    report.append(f'        "LightGBM": {len(lgbm_hits)} occurrences, of which as the current family '
+                  f'(without reference to v8 and outside the E2 comparison tables): {len(lgbm_current)}')
+    report.append(f'        old commit hashes (8417563 / 8b19287): {len(old_hashes)}')
     for f, i, txt in v8_hits[:5]:
         report.append(f'        [599] {f}:{i}: {txt}')
     for f, i, hist, txt in lgbm_current[:5]:
@@ -944,8 +947,8 @@ def final_checks(table26, bench, splits_df, src, zip_path: Path, tree: Path):
     for f, i, pat, txt in old_hashes[:5]:
         report.append(f'        [{pat}] {f}:{i}: {txt}')
     n_hist = sum(1 for h in lgbm_hits if h[2])
-    report.append(f'        допустимые упоминания LightGBM ({n_hist}): только как семейство-конкурент '
-                  f'в E2 и как исторический факт про v8')
+    report.append(f'        permissible mentions of LightGBM ({n_hist}): only as a competing family '
+                  f'in E2 and as a historical fact about v8')
 
     # 5) zip ---------------------------------------------------------------
     size = zip_path.stat().st_size
@@ -957,17 +960,17 @@ def final_checks(table26, bench, splits_df, src, zip_path: Path, tree: Path):
     non_ascii = [n for n in names_in_zip if not n.isascii()]
     cond = (bad is None) and not cache_entries and not non_ascii
     ok &= cond
-    report.append(f'[{"PASS" if cond else "FAIL"}] Архив {zip_path.name}: '
-                  f'{size / 1024 / 1024:.1f} МБ, файлов {len(names_in_zip)}, '
-                  f'CRC {"ок" if bad is None else "ОШИБКА"}; '
-                  f'_cache/__pycache__/venv/.git внутри: {len(cache_entries)}; '
-                  f'не-ASCII имён: {len(non_ascii)}')
+    report.append(f'[{"PASS" if cond else "FAIL"}] Archive {zip_path.name}: '
+                  f'{size / 1024 / 1024:.1f} MB, {len(names_in_zip)} files, '
+                  f'CRC {"ok" if bad is None else "ERROR"}; '
+                  f'_cache/__pycache__/venv/.git inside: {len(cache_entries)}; '
+                  f'non-ASCII names: {len(non_ascii)}')
     n_frozen = sum(1 for n in names_in_zip if n.endswith('.joblib'))
-    report.append(f'        замороженных моделей в архиве: {n_frozen}; '
-                  f'таблица 26 и benchmark внутри: '
+    report.append(f'        frozen models in the archive: {n_frozen}; '
+                  f'Table 26 and benchmark inside: '
                   f'{any("table26_prioritized_candidates.csv" in n for n in names_in_zip)} / '
                   f'{any("onyx_kepler_benchmark_v9.csv" in n for n in names_in_zip)}')
-    report.append(f'        ключевых файлов в SHA256SUMS.txt: '
+    report.append(f'        key files in SHA256SUMS.txt: '
                   f'{len((REL / "SHA256SUMS.txt").read_text(encoding="utf-8").strip().splitlines())}')
     return ok, report
 
@@ -977,18 +980,18 @@ def final_checks(table26, bench, splits_df, src, zip_path: Path, tree: Path):
 
 def main():
     REL.mkdir(parents=True, exist_ok=True)
-    print('Читаю артефакты v9 из', V9)
+    print('Reading v9 artefacts from', V9)
     src = load_sources()
 
-    print('1/3 Таблица 26 …')
+    print('1/3 Table 26 …')
     t26_dir = REL / 'table26'
     t26_dir.mkdir(parents=True, exist_ok=True)
     table26 = build_table26(src, t26_dir)
     th = src['frozen']['variants']['A0']['thresholds']['a']
     write_text(t26_dir / 'table26_README.md', TABLE26_README.format(
-        pv=PIPELINE_VERSION, tp=f'{th["t_plus"]:.2f}'.replace('.', ','),
-        tm=f'{th["t_minus"]:.2f}'.replace('.', ','),
-        s0=f'{th["s0"]:.2f}'.replace('.', ','),
+        pv=PIPELINE_VERSION, tp=f'{th["t_plus"]:.2f}',
+        tm=f'{th["t_minus"]:.2f}',
+        s0=f'{th["s0"]:.2f}',
         nkic=int(table26['kic'].nunique())))
 
     print('2/3 Benchmark …')
@@ -1007,10 +1010,10 @@ def main():
     write_release_sha256(zip_path, tree)
 
     ok, report = final_checks(table26, bench, splits_df, src, zip_path, tree)
-    print('\n=== ФИНАЛЬНАЯ ПРОВЕРКА ===')
+    print('\n=== FINAL VERIFICATION ===')
     for line in report:
         print(line)
-    print('ИТОГ:', 'PASS' if ok else 'FAIL')
+    print('RESULT:', 'PASS' if ok else 'FAIL')
     return 0 if ok else 1
 
 

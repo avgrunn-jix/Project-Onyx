@@ -6,121 +6,121 @@ Unlike black-box deep learning systems, Onyx focuses on honest evaluation, featu
 
 ---
 
-## Кратко о проекте (v9)
+## Project overview (v9)
 
-Project-Onyx ищет в кривых блеска Kepler периодические транзитоподобные сигналы,
-сопоставляет их с каталогом KOI и классифицирует замороженным ансамблем **XGBoost,
-бэггинг по звёздам** (20 моделей, 38 признаков). Протокол зафиксирован заранее:
-разбиение по звёздам E1 → выбор семейства модели E2 → заморозка системы, порогов и
-абляций E3/E4 → **один** расчёт на закрытой тестовой части.
+Project-Onyx searches Kepler light curves for periodic transit-like signals, matches them
+against the KOI catalogue, and classifies them with a frozen **star-bagged XGBoost**
+ensemble (20 models, 38 features). The protocol was fixed in advance: star-grouped split
+E1 → model-family selection E2 → freeze of the system, thresholds, and ablations E3/E4 →
+**one** single evaluation on the locked test split.
 
-**Ключевые результаты v9** (коммит `04eaf3a`, конвейер
+**Key results of v9** (commit `04eaf3a`, pipeline
 `9|quick=0|flatten_days=3|max_signals=4`):
 
-| Показатель | Значение |
+| Quantity | Value |
 |---|---|
-| Размеченных сигналов (CONFIRMED / FALSE POSITIVE) | **555** (278 / 277) на 482 звёздах KIC |
-| Тестовая часть | **119 сигналов / 96 звёзд** (64 / 55) |
-| Модель | XGBoost, бэггинг по звёздам (20 моделей), 38 признаков |
-| ROC-AUC на тесте | **0,989** (95% ДИ 0,976; 0,998) |
-| Охват при цели (а) | **0,824** (98/119) |
-| Точность на принятых | **0,990** (1 ошибка из 98) |
-| Кандидаты в Таблице 26 | **36** сигналов KOI-CANDIDATE с вердиктом CANDIDATE |
-| Признаков в модели / минимум в A7 | 38 / 24 |
+| Labelled signals (CONFIRMED / FALSE POSITIVE) | **555** (278 / 277) on 482 KIC stars |
+| Test split | **119 signals / 96 stars** (64 / 55) |
+| Model | XGBoost, star-bagged (20 models), 38 features |
+| ROC-AUC on test | **0.989** (95% CI 0.976; 0.998) |
+| Coverage at objective (a) | **0.824** (98/119) |
+| Precision on accepted signals | **0.990** (1 error out of 98) |
+| Candidates in Table 26 | **36** KOI-CANDIDATE signals with verdict CANDIDATE |
+| Features in the model / minimum in A7 | 38 / 24 |
 
-> Таблица 26 — это **приоритизированные кандидаты для дальнейшей проверки, а не
-> подтверждённые планеты**: у сигналов KOI-CANDIDATE нет истинных меток.
+> Table 26 lists **prioritised candidates for further follow-up rather than confirmed
+> planets**: the KOI-CANDIDATE signals carry no ground-truth labels.
 
-Готовый релизный пакет лежит в `release_v9/`:
+The ready-to-use release package resides in `release_v9/`:
 
-| Путь | Содержимое |
+| Path | Contents |
 |---|---|
-| `release_v9/build_release_v9.py` | Скрипт сборки релиза (читает только артефакты v9). |
-| `release_v9/table26/` | Таблица 26: CSV, JSON и README (36 строк). |
-| `release_v9/benchmark/` | Benchmark: 555 сигналов, 38 признаков, сплиты, словарь данных, README. |
-| `release_v9/zenodo/` | Чистое дерево для Zenodo (код, артефакты v9, LICENSE, CITATION.cff). |
-| `release_v9/Project-Onyx_v9_zenodo.zip` | Готовый архив для загрузки. |
-| `release_v9/SHA256SUMS.txt` | Контрольные суммы архива и ключевых файлов. |
+| `release_v9/build_release_v9.py` | Release builder script (reads v9 artefacts only). |
+| `release_v9/table26/` | Table 26: CSV, JSON, and README (36 rows). |
+| `release_v9/benchmark/` | Benchmark: 555 signals, 38 features, splits, data dictionary, README. |
+| `release_v9/zenodo/` | Clean tree for Zenodo (code, v9 artefacts, LICENSE, CITATION.cff). |
+| `release_v9/Project-Onyx_v9_zenodo.zip` | Ready archive for upload. |
+| `release_v9/SHA256SUMS.txt` | Checksums of the archive and of the key files. |
 
-### Структура репозитория
+### Repository structure
 
 ```
 Project-Onyx/
-├── 1_data_extractor.py      # извлечение признаков: BLS-поиск, детрендинг, признаки
-├── 2_ml_pipeline.py         # автономный ML-конвейер (train/predict/transfer/inject)
-├── 3_demo_pipeline.py       # демо-конвейер на сбалансированной выборке звёзд
-├── main.py                  # CLI-оркестратор режимов
-├── onyx_features.py         # PIPELINE_VERSION, отбор 38 признаков, манифест, хеши
-├── onyx_report.py           # метрики, пороги воздержания, абляции, SHAP-таблицы
-├── onyx_showcase.py         # витринный рисунок Kepler-80
-├── onyx_console.py          # прогресс, логи, предупреждения
-├── experiments/             # протокол статьи: E1, E2, E3/E4 и проверка воспроизводимости
-│   ├── e1_split.py          # разбиение по звёздам, эфемеридные кластеры
-│   ├── e2_compare.py        # вложенная CV, правило выбора семейства
-│   ├── e2_validate.py       # подтверждение выбора на валидации
-│   ├── e34_freeze.py        # заморозка A0, эталонов, абляций, порогов
-│   ├── e34_test.py          # единственный расчёт на тестовой части
-│   ├── e34_candidates.py    # вердикты на сигналах KOI-CANDIDATE (Таблица 26)
-│   ├── e34_common.py        # общие константы и правила E3/E4
-│   ├── e34_preproc_check.py # проверка предобработки
-│   └── verify_reproducibility.py  # сквозная проверка SHA-256 цепочки
-├── tests/                   # автотесты (pytest, без сети)
-├── data/labels/             # снимки каталогов Kepler (KOI, EB, звёздный кэш)
-├── bench/                   # малый стенд для сравнения настроек поиска
+├── 1_data_extractor.py      # feature extraction: BLS search, detrending, features
+├── 2_ml_pipeline.py         # standalone ML pipeline (train/predict/transfer/inject)
+├── 3_demo_pipeline.py       # demo pipeline on a balanced star sample
+├── main.py                  # CLI orchestrator of modes
+├── onyx_features.py         # PIPELINE_VERSION, selection of 38 features, manifest, hashes
+├── onyx_report.py           # metrics, abstention thresholds, ablations, SHAP tables
+├── onyx_showcase.py         # Kepler-80 showcase figure
+├── onyx_console.py          # progress, logs, warnings
+├── experiments/             # manuscript protocol: E1, E2, E3/E4 and reproducibility check
+│   ├── e1_split.py          # star-grouped split, ephemeris clusters
+│   ├── e2_compare.py        # nested CV, family selection rule
+│   ├── e2_validate.py       # confirmation of the selection on validation
+│   ├── e34_freeze.py        # freeze of A0, baselines, ablations, thresholds
+│   ├── e34_test.py          # the single evaluation on the test split
+│   ├── e34_candidates.py    # verdicts on KOI-CANDIDATE signals (Table 26)
+│   ├── e34_common.py        # shared constants and E3/E4 rules
+│   ├── e34_preproc_check.py # preprocessing check
+│   └── verify_reproducibility.py  # end-to-end verification of the SHA-256 chain
+├── tests/                   # automated tests (pytest, no network)
+├── data/labels/             # snapshots of the Kepler catalogues (KOI, EB, stellar cache)
+├── bench/                   # small bench for comparing search settings
 ├── docs/                    # ARCHITECTURE.md, FEATURES.md, REPRODUCIBILITY.md
-└── release_v9/              # релизный пакет (см. выше)
+└── release_v9/              # release package (see above)
 ```
 
-### Установка
+### Installation
 
 ```bash
 python -m venv venv
 venv\Scripts\activate          # Windows; Linux/macOS: source venv/bin/activate
 pip install -r requirements.txt
-pip install pytest             # только для тестов
+pip install pytest             # tests only
 ```
 
-Проверенные версии — в `release_v9/zenodo/Project-Onyx_v9/versions.txt` (Python 3.12.3,
+Verified versions are listed in `release_v9/zenodo/Project-Onyx_v9/versions.txt` (Python 3.12.3,
 numpy 2.5.5, pandas 2.3.3, scipy 1.18.1, scikit-learn 1.10.0, xgboost 3.4.1,
 lightkurve 2.6.0, astropy 8.0.3).
 
-### Воспроизведение результатов v9
+### Reproducing the v9 results
 
-Полная цепочка (пути — как в прогоне v9, коммит `04eaf3a`):
+Full chain (paths as in the v9 run, commit `04eaf3a`):
 
 ```bash
-# 1. Извлечение признаков v9 (нужен доступ к MAST)
+# 1. v9 feature extraction (MAST access required)
 python main.py --mode demo --marked-stars 1000 --unmarked-stars 1000 --inverted-control \
     --output-dir outputs/run_v9/demo_v9
 
-# 2. E1: разбиение по звёздам и фиксация 38 признаков
+# 2. E1: star-grouped split and fixation of the 38 features
 python experiments/e1_split.py --run-dir outputs/run_v9 --out-dir outputs/experiments_v9/e1_e2
 
-# 3. E2: сравнение семейств моделей на train
+# 3. E2: comparison of model families on train
 python experiments/e2_compare.py --run-dir outputs/run_v9 --out-dir outputs/experiments_v9/e1_e2
 
-# 4. E3/E4: заморозка A0, эталонов, абляций и порогов (до раскрытия теста)
+# 4. E3/E4: freeze of A0, baselines, ablations, and thresholds (before unlocking the test split)
 python experiments/e34_freeze.py --run-dir outputs/run_v9 \
     --split-dir outputs/experiments_v9/e1_e2 --out-dir outputs/experiments_v9/e3_e4
 
-# 5. E3/E4: единственный расчёт на тестовой части
+# 5. E3/E4: the single evaluation on the test split
 python experiments/e34_test.py --run-dir outputs/run_v9 \
     --split-dir outputs/experiments_v9/e1_e2 --out-dir outputs/experiments_v9/e3_e4
 
-# 5b. Вердикты на KOI-CANDIDATE (Таблица 26)
+# 5b. Verdicts on KOI-CANDIDATE signals (Table 26)
 python experiments/e34_candidates.py --run-dir outputs/run_v9 \
     --split-dir outputs/experiments_v9/e1_e2 --out-dir outputs/experiments_v9/e3_e4
 
-# 6. Сквозная проверка воспроизводимости
+# 6. End-to-end reproducibility verification
 python experiments/verify_reproducibility.py \
     --extract-dir outputs/run_v9/demo_v9 \
     --e12-dir outputs/experiments_v9/e1_e2 \
     --e34-dir outputs/experiments_v9/e3_e4
 ```
 
-Подробности: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md),
+Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md),
 [docs/FEATURES.md](docs/FEATURES.md), [docs/REPRODUCIBILITY.md](docs/REPRODUCIBILITY.md).
-Английское описание модулей и режимов CLI — ниже.
+An English description of the modules and CLI modes follows below.
 
 ---
 
