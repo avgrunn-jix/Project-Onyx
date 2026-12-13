@@ -1,134 +1,13 @@
 # Project Onyx: Explainable Exoplanet Detection Pipeline
 
-Project Onyx is a modular, transparent, and explainable machine learning pipeline for finding exoplanet candidates in Kepler and TESS photometric light curves. It searches each star for several periodic transit-like signals, matches them against the KOI/TOI catalogs, and classifies them with star-grouped bagged gradient-boosted ensembles (star-bagged `A0` of the model family selected by the E2 rule — XGBoost on `v9` — in the locked manuscript experiment protocol under `experiments/`, and XGBoost ensembles in the standalone CLI modes).
+Project Onyx is a modular, transparent, and explainable machine learning pipeline for finding exoplanet candidates in Kepler and TESS photometric light curves. It searches each star for several periodic transit-like signals, matches them against the KOI/TOI catalogs, and classifies them with an ensemble of XGBoost models.
 
 Unlike black-box deep learning systems, Onyx focuses on honest evaluation, feature explainability (SHAP), confidence-based abstention, and anomaly detection. It applies star-level data splits to prevent leakage and handles multi-planet systems.
-
----
-
-## Project overview (v9)
-
-Project-Onyx searches Kepler light curves for periodic transit-like signals, matches them
-against the KOI catalogue, and classifies them with a frozen **star-bagged XGBoost**
-ensemble (20 models, 38 features). The protocol was fixed in advance: star-grouped split
-E1 → model-family selection E2 → freeze of the system, thresholds, and ablations E3/E4 →
-**one** single evaluation on the locked test split.
-
-**Key results of v9** (commit `04eaf3a`, pipeline
-`9|quick=0|flatten_days=3|max_signals=4`):
-
-| Quantity | Value |
-|---|---|
-| Labelled signals (CONFIRMED / FALSE POSITIVE) | **555** (278 / 277) on 482 KIC stars |
-| Test split | **119 signals / 96 stars** (64 / 55) |
-| Model | XGBoost, star-bagged (20 models), 38 features |
-| ROC-AUC on test | **0.989** (95% CI 0.976; 0.998) |
-| Coverage at objective (a) | **0.824** (98/119) |
-| Precision on accepted signals | **0.990** (1 error out of 98) |
-| Candidates in Table 26 | **36** KOI-CANDIDATE signals with verdict CANDIDATE |
-| Features in the model / minimum in A7 | 38 / 24 |
-
-> Table 26 lists **prioritised candidates for further follow-up rather than confirmed
-> planets**: the KOI-CANDIDATE signals carry no ground-truth labels.
-
-The ready-to-use release package resides in `release_v9/`:
-
-| Path | Contents |
-|---|---|
-| `release_v9/build_release_v9.py` | Release builder script (reads v9 artefacts only). |
-| `release_v9/table26/` | Table 26: CSV, JSON, and README (36 rows). |
-| `release_v9/benchmark/` | Benchmark: 555 signals, 38 features, splits, data dictionary, README. |
-| `release_v9/zenodo/` | Clean tree for Zenodo (code, v9 artefacts, LICENSE, CITATION.cff). |
-| `release_v9/Project-Onyx_v9_zenodo.zip` | Ready archive for upload. |
-| `release_v9/SHA256SUMS.txt` | Checksums of the archive and of the key files. |
-
-### Repository structure
-
-```
-Project-Onyx/
-├── 1_data_extractor.py      # feature extraction: BLS search, detrending, features
-├── 2_ml_pipeline.py         # standalone ML pipeline (train/predict/transfer/inject)
-├── 3_demo_pipeline.py       # demo pipeline on a balanced star sample
-├── main.py                  # CLI orchestrator of modes
-├── onyx_features.py         # PIPELINE_VERSION, selection of 38 features, manifest, hashes
-├── onyx_report.py           # metrics, abstention thresholds, ablations, SHAP tables
-├── onyx_showcase.py         # Kepler-80 showcase figure
-├── onyx_console.py          # progress, logs, warnings
-├── experiments/             # manuscript protocol: E1, E2, E3/E4 and reproducibility check
-│   ├── e1_split.py          # star-grouped split, ephemeris clusters
-│   ├── e2_compare.py        # nested CV, family selection rule
-│   ├── e2_validate.py       # confirmation of the selection on validation
-│   ├── e34_freeze.py        # freeze of A0, baselines, ablations, thresholds
-│   ├── e34_test.py          # the single evaluation on the test split
-│   ├── e34_candidates.py    # verdicts on KOI-CANDIDATE signals (Table 26)
-│   ├── e34_common.py        # shared constants and E3/E4 rules
-│   ├── e34_preproc_check.py # preprocessing check
-│   └── verify_reproducibility.py  # end-to-end verification of the SHA-256 chain
-├── tests/                   # automated tests (pytest, no network)
-├── data/labels/             # snapshots of the Kepler catalogues (KOI, EB, stellar cache)
-├── bench/                   # small bench for comparing search settings
-├── docs/                    # ARCHITECTURE.md, FEATURES.md, REPRODUCIBILITY.md
-└── release_v9/              # release package (see above)
-```
-
-### Installation
-
-```bash
-python -m venv venv
-venv\Scripts\activate          # Windows; Linux/macOS: source venv/bin/activate
-pip install -r requirements.txt
-pip install pytest             # tests only
-```
-
-Verified versions are listed in `release_v9/zenodo/Project-Onyx_v9/versions.txt` (Python 3.12.3,
-numpy 2.5.5, pandas 2.3.3, scipy 1.18.1, scikit-learn 1.10.0, xgboost 3.4.1,
-lightkurve 2.6.0, astropy 8.0.3).
-
-### Reproducing the v9 results
-
-Full chain (paths as in the v9 run, commit `04eaf3a`):
-
-```bash
-# 1. v9 feature extraction (MAST access required)
-python main.py --mode demo --marked-stars 1000 --unmarked-stars 1000 --inverted-control \
-    --output-dir outputs/run_v9/demo_v9
-
-# 2. E1: star-grouped split and fixation of the 38 features
-python experiments/e1_split.py --run-dir outputs/run_v9 --out-dir outputs/experiments_v9/e1_e2
-
-# 3. E2: comparison of model families on train
-python experiments/e2_compare.py --run-dir outputs/run_v9 --out-dir outputs/experiments_v9/e1_e2
-
-# 4. E3/E4: freeze of A0, baselines, ablations, and thresholds (before unlocking the test split)
-python experiments/e34_freeze.py --run-dir outputs/run_v9 \
-    --split-dir outputs/experiments_v9/e1_e2 --out-dir outputs/experiments_v9/e3_e4
-
-# 5. E3/E4: the single evaluation on the test split
-python experiments/e34_test.py --run-dir outputs/run_v9 \
-    --split-dir outputs/experiments_v9/e1_e2 --out-dir outputs/experiments_v9/e3_e4
-
-# 5b. Verdicts on KOI-CANDIDATE signals (Table 26)
-python experiments/e34_candidates.py --run-dir outputs/run_v9 \
-    --split-dir outputs/experiments_v9/e1_e2 --out-dir outputs/experiments_v9/e3_e4
-
-# 6. End-to-end reproducibility verification
-python experiments/verify_reproducibility.py \
-    --extract-dir outputs/run_v9/demo_v9 \
-    --e12-dir outputs/experiments_v9/e1_e2 \
-    --e34-dir outputs/experiments_v9/e3_e4
-```
-
-Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md),
-[docs/FEATURES.md](docs/FEATURES.md), [docs/REPRODUCIBILITY.md](docs/REPRODUCIBILITY.md).
-An English description of the modules and CLI modes follows below.
-
----
 
 ## Contents
 
 - [Key features](#key-features)
 - [Installation and quick start](#installation-and-quick-start)
-- [Reproducing paper results (Scopus protocol)](#reproducing-paper-results-scopus-protocol)
 - [Running tests](#running-tests)
 - [Pipeline modes](#pipeline-modes)
 - [Demo mode](#demo-mode)
@@ -154,7 +33,7 @@ An English description of the modules and CLI modes follows below.
 - **Centroid-shift diagnostics.** In-transit versus out-of-transit centroid shifts are computed from `centroid_col` and `centroid_row`, detrended per observation segment. The features are `centroid_shift_col_sigma`, `centroid_shift_row_sigma`, `centroid_shift_total_sigma`, and `centroid_shift_total_arcsec` (pixel scales of 3.98"/pixel for Kepler and 21.0"/pixel for TESS).
 - **Likely false-positive reason.** One binary XGBoost classifier is trained per KOI false-positive flag (`koi_fpflag_nt`, `koi_fpflag_ss`, `koi_fpflag_co`, `koi_fpflag_ec`) when enough positive and negative examples exist. Predictions include `p_reason_*` and `likely_reason` columns.
 - **Explainability (SHAP).** A `TreeExplainer` (Lundberg & Lee, 2017) reports the top 3 contributing features for every prediction, for example `secondary_depth_ppm=450 (negative)`, meaning a deep secondary eclipse pushed the model towards rejecting the candidate.
-- **Confidence and abstention.** The `train` mode builds an ensemble of 20 XGBoost models trained on star-grouped bootstraps (`CONFIRMED = 1`, `FALSE POSITIVE = 0`; `KOI-CANDIDATE` and showcase system `Kepler-80` excluded) and reports `p_mean` and `p_std`. A signal with ambiguous or uncertain scores gets the verdict `REVIEW` instead of a forced binary decision. The thresholds are searched on a grid using star-grouped (`GroupKFold`) out-of-fold predictions on the training split, and the first setting is used for which the confident verdicts reach at least 95% precision; if no setting reaches it, built-in defaults are used. Demo mode tunes its thresholds differently (see [Demo mode](#demo-mode)).
+- **Confidence and abstention.** The `train` mode builds an ensemble of 20 XGBoost models trained on star-grouped bootstraps and reports `p_mean` and `p_std`. A signal with ambiguous or uncertain scores gets the verdict `REVIEW` instead of a forced binary decision. The thresholds are searched on a grid, and the first setting is used for which the confident verdicts reach at least 95% precision (the share of correct `CANDIDATE` verdicts, and the share of correct `FALSE_POSITIVE` verdicts) on the training split; if no setting reaches it, built-in defaults are used. Demo mode tunes its thresholds differently (see [Demo mode](#demo-mode)).
 - **Synthetic transit injections.** The `inject` mode injects trapezoidal transits into quiet stars and measures how often the search recovers them (see [Pipeline modes](#pipeline-modes)).
 - **Mission transferability (Kepler → TESS).** The `transfer` mode compares direct transfer, a transfer with mission-dependent features removed, and in-domain cross-validation on TESS. It also computes the Kolmogorov-Smirnov (K-S) shift per feature.
 - **Unsupervised anomaly detection.** Isolation Forest (Liu, Ting & Zhou, 2008) and Local Outlier Factor scan all signals, including `UNMATCHED` and `HARMONIC` ones, and report signals that both methods rank among their top 50 and that did not receive a confident verdict.
@@ -179,67 +58,6 @@ python main.py --mode demo --marked-stars 4 --unmarked-stars 4 --quick --smoke-t
 > A smoke test only checks that the code runs end to end. Its results are not scientifically meaningful.
 
 Run `python main.py --help` for the full list of arguments.
-
-## Reproducing paper results (Scopus protocol)
-
-> [!IMPORTANT]
-> The canonical entry point for reproducing all tables, figures, and metrics reported in the manuscript (Scopus) is the locked experiment chain below (`v9` extraction → `experiments/e1_split.py` → `experiments/e2_compare.py` → `experiments/e34_freeze.py` → `experiments/e34_test.py` → `experiments/verify_reproducibility.py`). Standalone CLI modes (`main.py --mode train` / `2_ml_pipeline.py` and `main.py --mode demo` / `3_demo_pipeline.py`) are auxiliary exploration and demonstration utilities and are not used to produce manuscript metrics.
-
-End-to-end reproduction chain:
-
-1. **Photometric feature extraction (`v9`, `PIPELINE_VERSION = 9`).** Extract the 38 coverage-free astrophysical/photometric signal features, inverted-light-curve control detections (`--inverted-control`), KOI catalog and target-list snapshots (`koi_catalog_snapshot.csv`, `targets_manifest.csv`), periodic checkpoints, and the SHA-256 `extraction_manifest.json`:
-
-   ```bash
-   python main.py --mode demo --marked-stars 1000 --unmarked-stars 1000 --inverted-control --output-dir outputs/run_v9/demo_v9
-   ```
-
-2. **Experiment E1 — star-grouped split and feature freeze (`experiments/e1_split.py`).** Deterministically partitions stars into `train` (50%), `val` (15%), `calib` (15%), and locked `test` (20%) without star overlap, fixes the 38 model features (`compute_feature_columns(..., exclude_coverage=True)`), and restricts supervised labels strictly to `MATCHED` signals with `CONFIRMED = 1` and `FALSE POSITIVE = 0` (`KOI-CANDIDATE`, `HARMONIC`, `UNMATCHED`, and showcase star `Kepler-80` / KIC `4852528` are excluded from all supervised splits, calibration, and metrics):
-
-   ```bash
-   python experiments/e1_split.py --run-dir outputs/run_v9 --out-dir outputs/experiments_v9/e1_e2
-   ```
-
-3. **Experiment E2 — nested CV family comparison (`experiments/e2_compare.py`).** Compares seven classifier families (`lr`, `rf`, `xgb`, `lgbm`, `svm`, `mlp`, `xgb_ens`) strictly on `train` via nested star-grouped cross-validation with in-fold preprocessing and the pre-declared Pareto / `risk@0.70` selection rule (optional `val` confirmation via `experiments/e2_validate.py`):
-
-   ```bash
-   python experiments/e2_compare.py --run-dir outputs/run_v9 --out-dir outputs/experiments_v9/e1_e2
-   ```
-
-4. **Experiments E3–E4 (freeze) — pre-test freeze of bagged XGBoost `A0`, baselines, and ablations (`experiments/e34_freeze.py`).** The family of `A0` is the one selected by the pre-declared E2 rule (`chosen` in `e2_summary.json`; on `v9` that rule selects XGBoost); the script stops before fitting if that choice differs from `SELECTED_FAMILY` in `experiments/e34_common.py`. Fits the primary **star-bagged XGBoost `A0`** ensemble (20 star-level bootstrap XGBoost models built as in E2, with E2 hyperparameters `params.xgb` and median imputation), five baselines (the fifth is the single unbagged model of the E2-selected family), and E4 feature-group ablations (`A0`–`A7`) on `train + val`, calibrates abstention thresholds `(t+, t-, s0)` and split-conformal quantiles on `calib` without reading `split_test_ids.csv`, and writes `E34_decision.md`, `e34_frozen.json`, and SHA-256 model hashes (commit the frozen decision and hashes before unlocking `test`):
-
-   ```bash
-   python experiments/e34_freeze.py --run-dir outputs/run_v9 --split-dir outputs/experiments_v9/e1_e2 --out-dir outputs/experiments_v9/e3_e4
-   ```
-
-5. **Experiments E3–E4 (test) — guarded single-shot evaluation on the locked test split (`experiments/e34_test.py`).** Verifies that `E34_decision.md` and `e34_frozen.json` are committed with a clean working tree and matching model SHA-256 hashes, then unlocks `split_test_ids.csv` once to evaluate frozen **star-bagged XGBoost `A0`** (the E2-selected family), baselines, and E4 ablations (`E34_test_report.md`, `table_e4.md`, `e34_test_run.json`):
-
-   ```bash
-   python experiments/e34_test.py --run-dir outputs/run_v9 --split-dir outputs/experiments_v9/e1_e2 --out-dir outputs/experiments_v9/e3_e4
-   ```
-
-6. **End-to-end reproducibility verification (`experiments/verify_reproducibility.py`).** Verifies extraction manifest hashes, star-level split disjointness, frozen model checksums, single-shot test guard metadata, and deterministic consistency of the reproduced artifacts:
-
-   ```bash
-   python experiments/verify_reproducibility.py --run-dir outputs/run_v9 --split-dir outputs/experiments_v9/e1_e2 --out-dir outputs/experiments_v9/e3_e4
-   ```
-
-## Path flags of the E1-E4 scripts
-
-All scripts in `experiments/` take their inputs and outputs from flags, so any extraction run can be processed without editing code. Defaults are the v8 locations, so old commands work unchanged.
-
-- `--run-dir`: folder of the extraction run (holds `run_commit.txt`, `versions.txt`).
-- `--features-dir`: folder with `features_demo.csv`, `diagnostics_stars.csv` and the other extraction files. Default: `<run-dir>/demo_aws_2000`. Accepted by `e1_split.py`, `e2_compare.py`, `e2_validate.py`, `e2_memory.py`, `e34_preproc_check.py`, `e34_freeze.py`, `e34_candidates.py`, `e34_test.py`.
-- `--split-dir`: folder with the E1/E2 results (`e1_split_stars.csv`, `e2_best_params.json`, ...). Read only. Accepted by `e2_memory.py` and the `e34_*` scripts (`e2_compare.py` and `e2_validate.py` read and write the E1/E2 folder through `--out-dir`).
-- `--out-dir`: the only folder a script writes to. When it is given, nothing is written to `outputs/experiments/`.
-- `e1_split.py --expected-commit`: commit the run must come from. Without it, the identity check takes its expectations from the run itself: `extraction_manifest.json` (row counts, pipeline version, SHA-256 of the artifacts, `git_commit`) and `run_commit.txt` must agree. Runs without a manifest (v8) are still checked against the old built-in constants. `--no-identity-check` skips the check.
-- `e2_memory.py --params`: defaults to `<split-dir>/e2_best_params.json`.
-
-Example for the v9 run on a server (the extraction files lie in `run_v9/demo_v9`, not in `demo_aws_2000`):
-
-```bash
-python experiments/e1_split.py --run-dir ~/Project-Onyx/outputs/run_v9 --features-dir ~/Project-Onyx/outputs/run_v9/demo_v9 --out-dir ~/Project-Onyx/outputs/experiments_v9/e1_e2
-python experiments/e2_memory.py --run-dir ~/Project-Onyx/outputs/run_v9 --features-dir ~/Project-Onyx/outputs/run_v9/demo_v9 --split-dir ~/Project-Onyx/outputs/experiments_v9/e1_e2 --out-dir ~/Project-Onyx/outputs/experiments_v9/e3_e4
-```
 
 ## Running tests
 
@@ -317,7 +135,7 @@ Three more flags change how a run is resumed or evaluated:
 
 **Signal-or-noise stage.** When the inverted file exists, the demo trains a separate bootstrap XGBoost ensemble that separates `MATCHED` signals of the training half (class 1) from `INVERTED` signals of training-half stars (class 0), without the stellar features. Its threshold on `p_real` is chosen on star-grouped out-of-fold predictions so that at least 95% of the training `MATCHED` signals stay above it. On the control half, a `CANDIDATE` verdict is kept only when `p_real` reaches the threshold; otherwise the signal becomes `REVIEW`, and the earlier verdict is kept in `decision_before_noise_gate`. Without the inverted file the stage is skipped with a warning and the verdicts are as before.
 
-The metrics in `summary.md` are conditional on detection and on matching a confirmed or false-positive KOI: they are computed only on signals that the search found and that matched a catalog KOI period (`MATCHED`) with disposition `CONFIRMED` (class 1) or `FALSE POSITIVE` (class 0); unconfirmed `CANDIDATE` KOIs are excluded from supervised training and evaluation metrics. KOIs that the search missed, or found only at a harmonic, are not in them; the KOI recovery table in the summary reports those separately. Runtime estimates are given in [Performance](#performance).
+The metrics in `summary.md` are conditional on detection and on matching a KOI: they are computed only on signals that the search found and that matched a catalog KOI period (`MATCHED`). KOIs that the search missed, or found only at a harmonic, are not in them; the KOI recovery table in the summary reports those separately. Runtime estimates are given in [Performance](#performance).
 
 ### Showcase figure
 
@@ -378,7 +196,7 @@ Long extraction runs can be interrupted and resumed. This applies to any environ
 
 - **Autosave.** The rows of each star are flushed to disk (`flush` + `fsync`) as soon as that star is finished.
 - **Auto-resume.** Re-running the same command reads the finished stars from `--output` (or from the diagnostics file) and processes only the remaining ones. If the existing file lacks columns of the current feature schema (the centroid-shift columns), the extractor stops with an error: use `--no-resume` or a new `--output`.
-- <a id="pipeline-version"></a>**Pipeline version.** Every feature row and diagnostics row has a `pipeline_version` column: the `PIPELINE_VERSION` constant of `onyx_features.py` (currently `9`) plus the `quick`, `flatten_days` and `max_signals` settings. When resuming, the extractor stops with an error if the existing file has a different version or no such column. `--allow-legacy` turns that stop into a warning. `pipeline_version` is never used as a model feature.
+- <a id="pipeline-version"></a>**Pipeline version.** Every feature row and diagnostics row has a `pipeline_version` column: the `PIPELINE_VERSION` constant of `onyx_features.py` (currently `8`) plus the `quick`, `flatten_days` and `max_signals` settings. When resuming, the extractor stops with an error if the existing file has a different version or no such column. `--allow-legacy` turns that stop into a warning. `pipeline_version` is never used as a model feature.
 - `--no-resume`: start from scratch. This deletes the existing output, `_failed`, diagnostics, and `folded_curves.npz` files. Resuming is on by default.
 - `--star-timeout <SECONDS>`: time limit per star (default 1800 s). A star whose download or computation fails or hangs is recorded in `<output>_failed.csv` (for example `extracted_features_failed.csv`), and the pipeline moves on. Each row of the failed table keeps the original error text, the stage, and the number of attempts; the demo also fills `star_type` and `split`. After the run, the failed stars get one more attempt in a retry pass; on the next run a star is retried until it has failed 3 times. If the disk is below `--min-free-gb`, a star waits up to 10 minutes (checked every 30 s) before it is recorded as failed. A star that ignores its own deadline is abandoned after three times `--star-timeout`, counted from the moment its worker started, and recorded as failed.
 - `--cache-dir <PATH>`: where FITS files are downloaded (default: the system temporary folder, `tempfile.gettempdir()`). Files are deleted after feature extraction unless `--keep-raw` is set.

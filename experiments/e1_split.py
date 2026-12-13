@@ -1,7 +1,6 @@
 import argparse
 import datetime
 import hashlib
-import json
 import subprocess
 import sys
 from pathlib import Path
@@ -17,7 +16,6 @@ import exp_common as ec
 FRACTIONS = (0.50, 0.15, 0.15, 0.20)
 TEST_IDS_FILE = 'split_test_ids.csv'
 CALIB_IDS_FILE = 'split_calib_ids.csv'
-MANIFEST_FILE = 'extraction_manifest.json'
 EXPECTED_RUN_COMMIT = 'b1f1130fceb9dc252a55c760a286e71cc52606cc'
 EXPECTED = {
     'features_rows': 3219, 'features_cols': 56, 'features_size': 2626241,
@@ -38,9 +36,6 @@ ROLE_UNMARKED = 'неразмеченная'
 ROLE_FAILED = 'сбой'
 ROLE_SHOWCASE = 'витринная система'
 STRATA = ('только CONFIRMED', 'только FALSE POSITIVE', 'оба класса')
-EC_FLAG_COL = 'koi_fpflag_ec'
-EC_PERIOD_TOL = 0.001
-EC_PHASE_TOL = 0.05
 BALANCE_COLS = [('bls_period_d', 'период, сут'), ('bls_depth_ppm', 'глубина, ppm'), ('bls_depth_snr', 'bls_depth_snr'), ('n_transits_observed', 'число наблюдённых транзитов'), ('transit_count', 'transit_count')]
 PURPOSE = {
     ec.PART_TRAIN: 'обучение семейств и подбор гиперпараметров (E2, вложенная проверка)',
@@ -50,75 +45,13 @@ PURPOSE = {
 }
 
 
-def input_path(run_dir, name, in_subdir, features_dir=None):
-    return (ec.features_dir(run_dir, features_dir) if in_subdir else Path(run_dir)) / name
+def input_path(run_dir, name, in_subdir):
+    return (ec.features_dir(run_dir) if in_subdir else Path(run_dir)) / name
 
 
-def find_manifest(run_dir, fd):
-    for base in (Path(fd), Path(run_dir)):
-        p = base / MANIFEST_FILE
-        if p.exists():
-            return p
-    return None
-
-
-def read_run_commit(run_dir, fd=None):
-    bases = [Path(run_dir)] + ([Path(fd)] if fd is not None else [])
-    for base in bases:
-        p = base / 'run_commit.txt'
-        if p.exists():
-            return p.read_text(encoding='utf-8').strip()
-    return ''
-
-
-def check_identity(run_dir, features_dir=None, expected_commit=None):
-    fd = ec.features_dir(run_dir, features_dir)
+def check_identity(run_dir):
+    fd = ec.features_dir(run_dir)
     f = ec.read_features(fd / 'features_demo.csv')
-    mpath = find_manifest(run_dir, fd)
-    if mpath is None:
-        problems = legacy_identity_problems(run_dir, fd, f, expected_commit or EXPECTED_RUN_COMMIT)
-    else:
-        manifest = json.loads(mpath.read_text(encoding='utf-8'))
-        problems = manifest_identity_problems(run_dir, fd, f, manifest, expected_commit)
-    if problems:
-        raise SystemExit('Run identity check failed: ' + '; '.join(problems))
-
-
-def commit_problems(run_dir, fd, manifest_commit, expected_commit):
-    found = [c for c in (read_run_commit(run_dir, fd), str(manifest_commit or '')) if c]
-    target = expected_commit or (found[0] if found else '')
-    if any(c != target for c in found):
-        return ['run commit']
-    if expected_commit and not found:
-        return ['run commit is not recorded in run_commit.txt or the manifest']
-    return []
-
-
-def manifest_identity_problems(run_dir, fd, f, manifest, expected_commit):
-    counts = manifest.get('counts', {})
-    problems = []
-    if len(f) != counts.get('n_signals'):
-        problems.append(f"features_demo.csv rows {len(f)}")
-    if sorted(f['pipeline_version'].astype(str).unique()) != [str(manifest.get('pipeline_version'))]:
-        problems.append('pipeline_version')
-    ms = f['match_status'].value_counts().to_dict()
-    for status, key in (('MATCHED', 'n_matched'), ('HARMONIC', 'n_harmonic'), ('UNMATCHED', 'n_unmatched')):
-        if ms.get(status, 0) != counts.get(key):
-            problems.append(f"match_status {status} count")
-    if len(pd.read_csv(fd / 'diagnostics_stars.csv', usecols=[0])) != counts.get('n_planned'):
-        problems.append('diagnostics_stars.csv rows')
-    if len(pd.read_csv(fd / 'features_demo_failed.csv', usecols=[0])) != counts.get('n_failed'):
-        problems.append('features_demo_failed.csv rows')
-    for name, digest in sorted(manifest.get('artifacts_sha256', {}).items()):
-        path = fd / name
-        if not path.exists():
-            problems.append(f"{name} is missing")
-        elif not ec.hash_matches(path, digest):
-            problems.append(f"{name} sha256")
-    return problems + commit_problems(run_dir, fd, manifest.get('git_commit'), expected_commit)
-
-
-def legacy_identity_problems(run_dir, fd, f, expected_commit):
     problems = []
     if f.shape != (EXPECTED['features_rows'], EXPECTED['features_cols']):
         problems.append(f"features_demo.csv shape {f.shape}")
@@ -134,9 +67,11 @@ def legacy_identity_problems(run_dir, fd, f, expected_commit):
         problems.append('features_demo_inverted.csv rows')
     if len(pd.read_csv(fd / 'diagnostics_stars.csv', usecols=[0])) != EXPECTED['diag_rows']:
         problems.append('diagnostics_stars.csv rows')
-    if read_run_commit(run_dir, fd) != expected_commit:
+    commit = (Path(run_dir) / 'run_commit.txt').read_text(encoding='utf-8').strip()
+    if commit != EXPECTED_RUN_COMMIT:
         problems.append('run_commit.txt')
-    return problems
+    if problems:
+        raise SystemExit('Run identity check failed: ' + '; '.join(problems))
 
 
 def allocate_counts(n, fractions):
@@ -163,95 +98,24 @@ def sort_ids(ids):
     return sorted(ids, key=lambda s: (len(str(s)), str(s)))
 
 
-def ephemeris_clusters(features, showcase_id=ec.SHOWCASE_ID, period_tol=EC_PERIOD_TOL, phase_tol=EC_PHASE_TOL):
-    need = ['bls_period_d', 'bls_epoch', EC_FLAG_COL]
-    if any(c not in features.columns for c in need):
-        return []
-    lab = features[ec.labeled_mask(features, showcase_id)]
-    recs = []
-    for _, r in lab.iterrows():
-        per, t0 = pd.to_numeric(r['bls_period_d'], errors='coerce'), pd.to_numeric(r['bls_epoch'], errors='coerce')
-        flag = pd.to_numeric(r[EC_FLAG_COL], errors='coerce')
-        if not (np.isfinite(per) and per > 0 and np.isfinite(t0)):
-            continue
-        recs.append((str(r['target_id']), str(r['signal_id']), float(per), float(t0), bool(np.isfinite(flag) and flag == 1)))
-    recs.sort(key=lambda t: t[2])
-    parent = {}
-
-    def find(a):
-        parent.setdefault(a, a)
-        while parent[a] != a:
-            parent[a] = parent[parent[a]]
-            a = parent[a]
-        return a
-
-    links = {}
-    for i, (ti, si, pi, ei, fi) in enumerate(recs):
-        for tj, sj, pj, ej, fj in recs[i + 1:]:
-            if pj - pi > period_tol * pj:
-                break
-            if ti == tj or not (fi or fj):
-                continue
-            if abs(float(ec.wrapped_phase(ej, pi, ei))) > phase_tol:
-                continue
-            ra, rb = find(ti), find(tj)
-            if ra != rb:
-                parent[ra] = rb
-            for t, sid, per in ((ti, si, pi), (tj, sj, pj)):
-                links.setdefault(t, {})[sid] = per
-    groups = {}
-    for t in list(parent):
-        groups.setdefault(find(t), set()).add(t)
-    out = []
-    for members in groups.values():
-        if len(members) < 2:
-            continue
-        ms = sort_ids(members)
-        sigs = sorted(sid for t in ms for sid in links.get(t, {}))
-        pers = [per for t in ms for per in links.get(t, {}).values()]
-        out.append({'stars': ms, 'signals': sigs, 'period_d_median': float(np.median(pers)) if pers else float('nan')})
-    out.sort(key=lambda c: (len(c['stars'][0]), c['stars'][0]))
-    return out
-
-
-def combine_strata(values):
-    vals = set(values)
-    if STRATA[2] in vals or (STRATA[0] in vals and STRATA[1] in vals):
-        return STRATA[2]
-    return next(iter(vals))
-
-
-def stratified_split(star_strata, seed, fractions, clusters=None):
+def stratified_split(star_strata, seed, fractions):
     rng = np.random.RandomState(seed)
-    member_of = {}
-    for cl in clusters or []:
-        ms = sort_ids([m for m in (cl['stars'] if isinstance(cl, dict) else cl) if m in star_strata])
-        if len(ms) > 1:
-            for m in ms:
-                member_of[m] = ms
-    units = {}
-    for s in star_strata:
-        ms = member_of.get(s, [s])
-        units[ms[0]] = ms
-    unit_stratum = {rep: combine_strata(star_strata[m] for m in ms) for rep, ms in units.items()}
     assign = {}
     for stratum in STRATA:
-        reps = sort_ids([r for r, st in unit_stratum.items() if st == stratum])
-        if not reps:
+        stars = sort_ids([s for s, st in star_strata.items() if st == stratum])
+        if not stars:
             continue
-        perm = [reps[i] for i in rng.permutation(len(reps))]
-        counts = allocate_counts(sum(len(units[r]) for r in reps), fractions)
-        edges = np.cumsum(counts)
+        perm = [stars[i] for i in rng.permutation(len(stars))]
+        counts = allocate_counts(len(stars), fractions)
         pos = 0
-        for r in perm:
-            part = ec.PARTS[min(int(np.searchsorted(edges, pos, side='right')), len(ec.PARTS) - 1)]
-            for s in units[r]:
+        for part, k in zip(ec.PARTS, counts):
+            for s in perm[pos:pos + k]:
                 assign[s] = part
-            pos += len(units[r])
+            pos += k
     return assign
 
 
-def build_star_table(features, diag, failed_ids, seed, fractions, showcase_id=ec.SHOWCASE_ID, clusters=None):
+def build_star_table(features, diag, failed_ids, seed, fractions, showcase_id=ec.SHOWCASE_ID):
     lab = features[ec.labeled_mask(features, showcase_id)]
     cand = features[ec.candidate_mask(features, showcase_id)]
     n_pos = lab[lab['label'] == ec.LABEL_POS].groupby('target_id').size()
@@ -262,9 +126,7 @@ def build_star_table(features, diag, failed_ids, seed, fractions, showcase_id=ec
     for tid in sort_ids(set(lab['target_id'])):
         p, q = int(n_pos.get(tid, 0)), int(n_neg.get(tid, 0))
         strata[tid] = STRATA[2] if p and q else (STRATA[0] if p else STRATA[1])
-    if clusters is None:
-        clusters = ephemeris_clusters(features, showcase_id)
-    assign = stratified_split(strata, seed, fractions, clusters)
+    assign = stratified_split(strata, seed, fractions)
     rows = []
     for _, d in diag.iterrows():
         tid = str(d['target_id'])
@@ -414,7 +276,7 @@ def table1_md(lab, stars):
     rows.append({'Подмножество': 'итого', 'Звёзд': lab['target_id'].nunique(), 'Положительных': int(lab['y'].sum()), 'Отрицательных': int((1 - lab['y']).sum()), 'Назначение': 'размеченные сигналы MATCHED без Kepler-80 и без CANDIDATE'})
     n_test = int((lab['part'] == ec.PART_TEST).sum())
     text = ec.heading(1, 'Таблица 1. Разбиение размеченных сигналов по звёздам')
-    text += 'Положительные — сигналы CONFIRMED, отрицательные — FALSE POSITIVE (только MATCHED). Звезда целиком в одной части; доли 50/15/15/20 % считаются по числу звёзд с размеченными сигналами, seed 42, стратификация по составу звезды (только CONFIRMED / только FALSE POSITIVE / оба класса); звёзды с общими эфемеридами (koi_fpflag_ec = 1, совпадение периода и фазы) объединены в кластеры, и каждый кластер целиком попадает в одну часть.\n\n'
+    text += 'Положительные — сигналы CONFIRMED, отрицательные — FALSE POSITIVE (только MATCHED). Звезда целиком в одной части; доли 50/15/15/20 % считаются по числу звёзд с размеченными сигналами, seed 42, стратификация по составу звезды (только CONFIRMED / только FALSE POSITIVE / оба класса).\n\n'
     text += ec.md_table(pd.DataFrame(rows))
     text += f"\nСигналов в отложенном тесте: {n_test}. Это меньше желаемых «нескольких сотен»: интервалы итоговых метрик на тесте будут широкими.\n"
     text += f"\nCANDIDATE-сигналы ({int(stars['CANDIDATE'].sum())}) и Kepler-80 (4 сигнала) в таблицу не входят.\n"
@@ -436,23 +298,23 @@ def rel_path(path):
         return str(path).replace(chr(92), '/')
 
 
-def provenance(run_dir, seed, fractions, flow, out_dir, clusters=None, stars=None, features_dir=None):
+def provenance(run_dir, seed, fractions, flow, out_dir):
     files = {}
     for name, sub in INPUT_FILES:
-        p = input_path(run_dir, name, sub, features_dir)
-        files[rel_path(p)] = {'sha256': ec.sha256_file_norm(p), 'lines': ec.count_lines(p), 'bytes': p.stat().st_size}
+        p = input_path(run_dir, name, sub)
+        files[rel_path(p)] = {'sha256': ec.sha256_file(p), 'lines': ec.count_lines(p), 'bytes': p.stat().st_size}
     labels = ec.ROOT / 'data' / 'labels' / 'kepler_labels.csv'
     ldf = pd.read_csv(labels)
     log = git_out(['log', '-1', '--format=%H|%aI', '--', 'data/labels/kepler_labels.csv']).split('|')
     split_files = {}
     for name in [ec.SPLIT_STARS_FILE, TEST_IDS_FILE, CALIB_IDS_FILE, 'e1_signal_registry.csv', ec.FEATURE_LIST_FILE]:
-        split_files[name] = ec.sha256_file_norm(Path(out_dir) / name)
-    f = ec.read_features(ec.features_dir(run_dir, features_dir) / 'features_demo.csv')
+        split_files[name] = ec.sha256_file(Path(out_dir) / name)
+    f = ec.read_features(ec.features_dir(run_dir) / 'features_demo.csv')
     return {
         'created_utc': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
         'seed': seed, 'fractions': dict(zip(ec.PARTS, fractions)),
         'run_dir': rel_path(run_dir),
-        'run_commit': read_run_commit(run_dir, ec.features_dir(run_dir, features_dir)),
+        'run_commit': (Path(run_dir) / 'run_commit.txt').read_text(encoding='utf-8').strip(),
         'repo_commit': git_out(['rev-parse', 'HEAD']), 'repo_branch': git_out(['rev-parse', '--abbrev-ref', 'HEAD']),
         'pipeline_version': sorted(f['pipeline_version'].astype(str).unique()),
         'input_files': files,
@@ -460,44 +322,32 @@ def provenance(run_dir, seed, fractions, flow, out_dir, clusters=None, stars=Non
             'path': 'data/labels/kepler_labels.csv', 'source': 'NASA Exoplanet Archive, таблица cumulative (KOI)',
             'access_date_note': 'дата последнего коммита файла в git; архив не запрашивался',
             'last_commit': log[0] if log else '', 'last_commit_date': log[1] if len(log) > 1 else '',
-            'sha256_working_copy': ec.sha256_file_norm(labels), 'rows': int(len(ldf)), 'columns': list(ldf.columns),
+            'sha256_working_copy': ec.sha256_file(labels), 'rows': int(len(ldf)), 'columns': list(ldf.columns),
             'dispositions': {str(k): int(v) for k, v in ldf['label'].value_counts().items()},
         },
-        'flow': flow, 'outputs_sha256': split_files, 'hash_method': 'sha256_file_norm: для .csv/.json/.md/.txt/.py окончания строк CRLF приводятся к LF, остальные файлы побайтно',
-        'ephemeris_clusters': cluster_records(clusters or [], stars), 'packages': ec.package_versions(),
+        'flow': flow, 'outputs_sha256': split_files, 'packages': ec.package_versions(),
         'showcase_excluded': {'target_id': ec.SHOWCASE_ID, 'reason': 'витринная система'},
     }
 
 
-def cluster_records(clusters, stars=None):
-    part_of = dict(zip(stars['target_id'], stars['часть_полная'])) if stars is not None else {}
-    recs = []
-    for cl in clusters:
-        parts = sorted(set(part_of.get(t, '') for t in cl['stars']))
-        recs.append({'stars': list(cl['stars']), 'signals': list(cl['signals']), 'period_d_median': cl['period_d_median'], 'parts': parts, 'part': parts[0] if len(parts) == 1 else ''})
-    return {'rule': f"звёзды с размеченными сигналами, совпадающими по bls_period_d в пределах {EC_PERIOD_TOL:.1%} и по фазе bls_epoch в пределах {EC_PHASE_TOL:.0%} периода, если хотя бы у одного сигнала пары {EC_FLAG_COL} = 1; связные компоненты целиком в одной части",
-            'n_clusters': len(recs), 'n_stars': int(sum(len(r['stars']) for r in recs)), 'clusters': recs}
-
-
-def load_diag(run_dir, features_dir=None):
-    d = pd.read_csv(ec.features_dir(run_dir, features_dir) / 'diagnostics_stars.csv', dtype={'target_id': str})
+def load_diag(run_dir):
+    d = pd.read_csv(ec.features_dir(run_dir) / 'diagnostics_stars.csv', dtype={'target_id': str})
     kind_col = 'тип' if 'тип' in d.columns else 'star_type'
     kinds = d[kind_col].astype(str)
     d['star_kind'] = np.where(kinds.str.startswith('Отмеченная') | (kinds == 'MARKED'), 'MARKED', 'UNMARKED')
     return d
 
 
-def run(run_dir, out_dir, seed=ec.SEED, fractions=FRACTIONS, identity_check=True, features_dir=None, expected_commit=None):
+def run(run_dir, out_dir, seed=ec.SEED, fractions=FRACTIONS, identity_check=True):
     run_dir, out_dir = Path(run_dir), Path(out_dir)
     if identity_check:
-        check_identity(run_dir, features_dir, expected_commit)
+        check_identity(run_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    fd = ec.features_dir(run_dir, features_dir)
+    fd = ec.features_dir(run_dir)
     features = ec.read_features(fd / 'features_demo.csv')
-    diag = load_diag(run_dir, features_dir)
+    diag = load_diag(run_dir)
     failed = pd.read_csv(fd / 'features_demo_failed.csv', dtype={'target_id': str})
-    clusters = ephemeris_clusters(features)
-    stars = build_star_table(features, diag, set(failed['target_id']), seed, fractions, clusters=clusters)
+    stars = build_star_table(features, diag, set(failed['target_id']), seed, fractions)
     public = stars.copy()
     public['часть'] = public['часть_полная'].map(public_part)
     public = public.drop(columns=['часть_полная'])
@@ -514,7 +364,7 @@ def run(run_dir, out_dir, seed=ec.SEED, fractions=FRACTIONS, identity_check=True
     write_csv(bal, out_dir / 'e1_balance.csv')
     ec.write_text(out_dir / 'e1_balance.md', balance_md(bal, lab))
     ec.write_text(out_dir / 'table1.md', table1_md(lab, stars))
-    prov = provenance(run_dir, seed, list(fractions), flow, out_dir, clusters, stars, features_dir)
+    prov = provenance(run_dir, seed, list(fractions), flow, out_dir)
     ec.write_json(out_dir / 'e1_provenance.json', prov)
     return stars, registry, lab
 
@@ -530,13 +380,11 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description='E1: data audit and star-level split of the 2000-star run')
     ap.add_argument('--run-dir', default=str(ec.RUN_DIR))
     ap.add_argument('--out-dir', default=str(ec.OUT_DIR))
-    ec.add_features_dir_arg(ap)
     ap.add_argument('--seed', type=int, default=ec.SEED)
     ap.add_argument('--fractions', type=parse_fractions, default=FRACTIONS)
     ap.add_argument('--no-identity-check', action='store_true')
-    ap.add_argument('--expected-commit', default=None, help='commit the run must come from; default is the commit recorded in the run itself')
     args = ap.parse_args(argv)
-    stars, registry, lab = run(args.run_dir, args.out_dir, args.seed, args.fractions, identity_check=not args.no_identity_check, features_dir=args.features_dir, expected_commit=args.expected_commit)
+    stars, registry, lab = run(args.run_dir, args.out_dir, args.seed, args.fractions, identity_check=not args.no_identity_check)
     for part in ec.PARTS:
         s = lab[lab['part'] == part]
         print(f"{part}: stars={s['target_id'].nunique()} signals={len(s)} pos={int(s['y'].sum())} neg={int((1 - s['y']).sum())}")
