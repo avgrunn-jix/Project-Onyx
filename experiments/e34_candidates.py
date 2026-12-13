@@ -26,16 +26,17 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description='Verdicts of the frozen A0 system on CANDIDATE signals (no true labels)')
     ap.add_argument('--run-dir', default=str(ec.RUN_DIR))
     ap.add_argument('--split-dir', default=str(ec.OUT_DIR))
+    ec.add_features_dir_arg(ap)
     ap.add_argument('--out-dir', default=str(cm.E3_OUT_DIR))
     ap.add_argument('--repo-root', default=str(ec.ROOT))
     args = ap.parse_args(argv)
     warnings.filterwarnings('ignore')
     out = Path(args.out_dir)
     try:
-        frozen, decision_commit = et.guard(out, args.repo_root, args.split_dir, args.run_dir)
+        frozen, decision_commit = et.guard(out, args.repo_root, args.split_dir, args.run_dir, args.features_dir)
     except et.GuardError as exc:
         raise SystemExit('e34_candidates.py отказывается работать: ' + str(exc))
-    feat_path = ec.features_dir(args.run_dir) / 'features_demo.csv'
+    feat_path = ec.features_dir(args.run_dir, args.features_dir) / 'features_demo.csv'
     if not ec.hash_matches(feat_path, frozen['data']['features_sha256']):
         raise SystemExit('файл признаков отличается от замороженного')
     features = ec.read_features(feat_path)

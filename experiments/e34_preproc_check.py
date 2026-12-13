@@ -193,6 +193,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description='Preprocessing check of the current XGBoost ensemble on the training part')
     ap.add_argument('--run-dir', default=str(ec.RUN_DIR))
     ap.add_argument('--split-dir', default=str(ec.OUT_DIR))
+    ec.add_features_dir_arg(ap)
     ap.add_argument('--out-dir', default=str(E3_OUT_DIR))
     ap.add_argument('--workers', type=int, default=2)
     ap.add_argument('--n-boot', type=int, default=e2.N_BOOT)
@@ -200,7 +201,7 @@ def main(argv=None):
     warnings.filterwarnings('ignore')
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    df, cols = e2.load_labeled_part(args.split_dir, args.run_dir, ec.PART_TRAIN)
+    df, cols = e2.load_labeled_part(args.split_dir, args.run_dir, ec.PART_TRAIN, args.features_dir)
     X = df[cols].values.astype(float)
     y = df['y'].values.astype(int)
     groups = df['target_id'].astype(str).values

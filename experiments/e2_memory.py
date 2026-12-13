@@ -69,7 +69,7 @@ def measure_peak(fit, proc):
     return {'rss_before_mb': before.rss / MB, 'peak_mb': peak / MB, 'increment_mb': (peak - before.rss) / MB, 'method': method, 'samples': sampler.samples}
 
 
-def worker(family, params_path):
+def worker(family, params_path, run_dir, split_dir, features_dir=None):
     import psutil
     from threadpoolctl import threadpool_limits
     import lightgbm
@@ -77,7 +77,7 @@ def worker(family, params_path):
     import e2_compare as e2
     ec.load_demo_module()
     params = json.loads(Path(params_path).read_text(encoding='utf-8'))['params'][family]
-    df, cols = e2.load_labeled_part(ec.OUT_DIR, ec.RUN_DIR, ec.PART_TRAIN)
+    df, cols = e2.load_labeled_part(split_dir, run_dir, ec.PART_TRAIN, features_dir)
     X = df[cols].values.astype(float)
     y = df['y'].values.astype(int)
     groups = df['target_id'].astype(str).values
@@ -93,10 +93,10 @@ def worker(family, params_path):
     print('RESULT ' + json.dumps(rec), flush=True)
 
 
-def run_worker(family, params_path):
+def run_worker(family, params_path, run_dir, split_dir, features_dir=None):
     env = dict(os.environ)
     env['PYTHONIOENCODING'] = 'utf-8'
-    out = subprocess.run([sys.executable, str(Path(__file__).resolve()), '--worker', family, '--params', str(params_path)], capture_output=True, text=True, encoding='utf-8', env=env, timeout=1800)
+    out = subprocess.run([sys.executable, str(Path(__file__).resolve()), '--worker', family, '--params', str(params_path), '--run-dir', str(run_dir), '--split-dir', str(split_dir)] + (['--features-dir', str(features_dir)] if features_dir else []), capture_output=True, text=True, encoding='utf-8', env=env, timeout=1800)
     for line in out.stdout.splitlines():
         if line.startswith('RESULT '):
             return json.loads(line[len('RESULT '):])
@@ -132,12 +132,17 @@ def table_md(records, params_path, params_sha):
 def main(argv=None):
     ap = argparse.ArgumentParser(description='Peak memory of fitting each E2 model family on the training part')
     ap.add_argument('--worker', default=None)
-    ap.add_argument('--params', default=str(ec.OUT_DIR / 'e2_best_params.json'))
+    ap.add_argument('--run-dir', default=str(ec.RUN_DIR))
+    ap.add_argument('--split-dir', default=str(ec.OUT_DIR))
+    ec.add_features_dir_arg(ap)
+    ap.add_argument('--params', default=None, help='default is <split-dir>/e2_best_params.json')
     ap.add_argument('--out-dir', default=str(E3_OUT_DIR))
     ap.add_argument('--repeats', type=int, default=REPEATS)
     args = ap.parse_args(argv)
+    if args.params is None:
+        args.params = str(Path(args.split_dir) / 'e2_best_params.json')
     if args.worker:
-        worker(args.worker, args.params)
+        worker(args.worker, args.params, args.run_dir, args.split_dir, args.features_dir)
         return
     import e2_compare as e2
     out = Path(args.out_dir)
@@ -145,7 +150,7 @@ def main(argv=None):
     records = []
     for rep in range(args.repeats):
         for f in e2.FAMILIES:
-            rec = run_worker(f, args.params)
+            rec = run_worker(f, args.params, args.run_dir, args.split_dir, args.features_dir)
             rec['repeat'] = rep
             records.append(rec)
             print(f"{f} repeat {rep}: peak {rec['peak_mb']:.1f} MB, increment {rec['increment_mb']:.1f} MB ({rec['method']})", flush=True)
